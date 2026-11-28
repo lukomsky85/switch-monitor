@@ -1578,40 +1578,45 @@ def tg_command_down():
 
 
 def tg_command_find(query):
-    """Текст для /find <mac|ip|name> — топ-5 результатов."""
+    """Текст для /find <mac|ip|name> — только АКТУАЛЬНОЕ местоположение.
+    Показывает 1 запись на устройство (где оно сейчас), плюс краткую сводку истории."""
     if not query or not query.strip():
         return "Использование: /find MAC или /find IP или /find имя\nПример: /find 10.0.0.5"
     q_str = query.strip()
     mac_q = _norm_mac_query(q_str)
-    sql = ("SELECT p.switch_id, p.if_index, p.mac, p.last_seen, "
-           "c.ip, c.name, c.comment, s.name AS sw_name, s.ip AS sw_ip, s.status "
-           "FROM port_clients p "
-           "LEFT JOIN clients c ON c.mac = p.mac "
-           "LEFT JOIN switches s ON s.id = p.switch_id "
-           "WHERE 1=0")
-    args = []
+    # Шаг 1: находим уникальные MAC, соответствующие запросу
     if mac_q:
-        sql = sql.replace("WHERE 1=0", "WHERE p.mac = ?") + " ORDER BY p.last_seen DESC LIMIT 5"
-        args = [mac_q]
+        macs = [r["mac"] for r in q("SELECT DISTINCT mac FROM port_clients WHERE mac=?", (mac_q,))]
     else:
         like = f"%{q_str.lower()}%"
-        sql = sql.replace("WHERE 1=0",
-                          "WHERE LOWER(c.ip) LIKE ? OR LOWER(c.name) LIKE ? OR LOWER(c.comment) LIKE ?")
-        sql += " ORDER BY p.last_seen DESC LIMIT 5"
-        args = [like, like, like]
-    try:
-        rows = q(sql, args)
-    except Exception as e:  # noqa: BLE001
-        return f"Ошибка поиска: {e}"
-    if not rows:
+        macs = [r["mac"] for r in q(
+            "SELECT DISTINCT p.mac FROM port_clients p "
+            "LEFT JOIN clients c ON c.mac = p.mac "
+            "WHERE LOWER(c.ip) LIKE ? OR LOWER(c.name) LIKE ? OR LOWER(c.comment) LIKE ? "
+            "LIMIT 5", (like, like, like))]
+    if not macs:
         return f"Ничего не найдено по «{q_str}»."
-    out = [f"🔎 Найдено {len(rows)} записей по «{q_str}\":"]
-    for r in rows:
+    # Шаг 2: для каждого MAC берём только свежайшую запись
+    out = [f"🔎 Поиск «{q_str}» — {len(macs)} устройств:"]
+    for mac in macs[:5]:
+        r = q("SELECT p.switch_id, p.if_index, p.mac, p.last_seen, p.first_seen, "
+              "c.ip, c.name, c.comment, s.name AS sw_name, s.ip AS sw_ip "
+              "FROM port_clients p "
+              "LEFT JOIN clients c ON c.mac = p.mac "
+              "LEFT JOIN switches s ON s.id = p.switch_id "
+              "WHERE p.mac = ? ORDER BY p.last_seen DESC LIMIT 1", (mac,), one=True)
+        if not r:
+            continue
         who = " ".join(x for x in (r["comment"] or r["name"] or "", r["ip"] or "", f"[{r['mac']}]") if x)
         vendor = oui_lookup(r["mac"])
         if vendor:
             who += f" ({vendor})"
-        out.append(f"  • {who}\n    {r['sw_name']} ({r['sw_ip']}), порт {r['if_index']}, последний раз {r['last_seen']}")
+        hist = q("SELECT COUNT(*) AS cnt, COUNT(DISTINCT switch_id) AS sw_cnt "
+                 "FROM port_clients WHERE mac=?", (r["mac"],), one=True)
+        hist_line = ""
+        if hist and hist["cnt"] > 1:
+            hist_line = f"\n    📊 ранее: {hist['cnt']} записей на {hist['sw_cnt']} свичах"
+        out.append(f"  • {who}\n    📍 сейчас: {r['sw_name']} ({r['sw_ip']}), порт {r['if_index']}, {r['last_seen']}{hist_line}")
     return "\n".join(out)
 
 
@@ -3827,15 +3832,33 @@ def search():
             conditions.append("(LOWER(c.ip) LIKE ? OR LOWER(c.name) LIKE ? OR LOWER(c.comment) LIKE ?)")
             args += [like, like, like]
         if conditions:
-            sql = sql.replace("WHERE 1=0", "WHERE " + " OR ".join(conditions))
-            sql += " ORDER BY p.last_seen DESC LIMIT 200"
+            # Двухшаговый поиск: сначала уникальные MAC, потом свежайшая запись каждого
+            if mac_q:
+                macs_sql = "SELECT DISTINCT mac FROM port_clients WHERE mac=?"
+                macs_args = [mac_q]
+            else:
+                macs_sql = ("SELECT DISTINCT p.mac FROM port_clients p "
+                            "LEFT JOIN clients c ON c.mac = p.mac "
+                            "WHERE " + " OR ".join(conditions))
+                macs_args = args
             try:
-                raw = q(sql, args)
-                # Конвертируем в dict и дополняем полем oui (производитель по MAC)
+                matching_macs = [r["mac"] for r in q(macs_sql, macs_args)]
                 results = []
-                for r in raw:
+                for mac in matching_macs[:50]:
+                    r = q("SELECT p.switch_id, p.if_index, p.mac, p.vlan, p.first_seen, p.last_seen, "
+                          "c.ip, c.name, c.comment, s.name AS sw_name, s.ip AS sw_ip, s.check_type "
+                          "FROM port_clients p "
+                          "LEFT JOIN clients c ON c.mac = p.mac "
+                          "LEFT JOIN switches s ON s.id = p.switch_id "
+                          "WHERE p.mac = ? ORDER BY p.last_seen DESC LIMIT 1", (mac,), one=True)
+                    if not r:
+                        continue
                     d = dict(r)
                     d["oui"] = oui_lookup(d.get("mac", ""))
+                    hist = q("SELECT COUNT(*) AS cnt, COUNT(DISTINCT switch_id) AS sw_cnt "
+                             "FROM port_clients WHERE mac=?", (d["mac"],), one=True)
+                    d["hist_cnt"] = hist["cnt"] if hist else 1
+                    d["hist_sw"] = hist["sw_cnt"] if hist else 1
                     results.append(d)
             except Exception as e:  # noqa: BLE001
                 err = str(e)[:200]
@@ -4473,7 +4496,7 @@ document.getElementById('switchover-btn').onclick=function(){
 {% if q and not err %}
 <div class="card tablecard"><h3 class="h" style="margin-bottom:10px">Результаты ({{ results|length }})</h3>
 {% if results %}
-<div class="scroll"><table><thead><tr><th>Свич</th><th>Порт</th><th>MAC</th><th>Производитель</th><th>Клиент (IP · имя · комментарий)</th><th>VLAN</th><th>Впервые замечен</th><th>Последний раз</th></tr></thead><tbody>
+<div class="scroll"><table><thead><tr><th>Свич</th><th>Порт</th><th>MAC</th><th>Производитель</th><th>Клиент (IP · имя · комментарий)</th><th>VLAN</th><th>Сейчас</th><th>История</th></tr></thead><tbody>
 {% for r in results %}
 <tr>
 <td><a href="{{ url_for('edit', sid=r.switch_id) }}">{{ r.sw_name or '—' }}</a><div class="sub mono">{{ r.sw_ip }}</div></td>
@@ -4482,11 +4505,11 @@ document.getElementById('switchover-btn').onclick=function(){
 <td>{% if r.oui %}<b>{{ r.oui }}</b>{% else %}<span class="muted">—</span>{% endif %}</td>
 <td>{% if r.ip or r.name or r.comment %}<b>{{ r.ip or '' }}</b>{% if r.name %} <span>{{ r.name }}</span>{% endif %}{% if r.comment %} <small class="muted">{{ r.comment }}</small>{% endif %}{% else %}<span class="muted">—</span>{% endif %}</td>
 <td class="mono">{{ r.vlan or '—' }}</td>
-<td class="mono">{{ r.first_seen }}</td>
-<td class="mono">{{ r.last_seen }}</td>
+<td class="mono">{{ r.last_seen }}{% if r.first_seen and r.first_seen != r.last_seen %}<div class="sub muted">с {{ r.first_seen[:10] }}</div>{% endif %}</td>
+<td>{% if r.hist_cnt and r.hist_cnt > 1 %}<small class="muted">{{ r.hist_cnt }} записей<br>на {{ r.hist_sw }} свичах</small>{% else %}<span class="muted">—</span>{% endif %}</td>
 </tr>
 {% endfor %}</tbody></table></div>
-<small>Сортировка по последнему времени появления. Если устройство сейчас не видно ни на одном порту — последняя запись покажет, где и когда оно было.</small>
+<small>Показано только АКТУАЛЬНОЕ местоположение каждого устройства. Колонка «История» — сколько записей в прошлом. Для полной истории используйте страницу «Устройства».</small>
 {% else %}
 <div class="empty">Ничего не найдено. Проверьте написание или убедитесь, что история MAC включена в настройках.</div>
 {% endif %}
