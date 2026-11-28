@@ -3679,6 +3679,118 @@ def events():
     return render_template("events.html", events=q("SELECT * FROM events ORDER BY id DESC LIMIT 200"))
 
 
+# ───────────────────────── Управление устройствами (клиентами) ─────────────────────────
+@app.route("/clients")
+@auth
+def clients_page():
+    """Список всех известных устройств (MAC → IP/имя/комментарий).
+    Часть данных из MikroTik, часть — введена вручную."""
+    rows = q("SELECT mac, ip, name, comment, iface, updated, mt_port FROM clients ORDER BY "
+             "CASE WHEN name != '' THEN 0 ELSE 1 END, name, mac")
+    total = len(rows)
+    return render_template("clients.html", clients=rows, total=total, icons=ICONS)
+
+
+@app.route("/clients/add", methods=["POST"])
+@auth
+def clients_add():
+    mac = norm_mac(request.form.get("mac", ""))
+    if not mac:
+        flash("Некорректный MAC — нужен формат AA:BB:CC:DD:EE:FF (12 hex-символов)")
+        return redirect(url_for("clients_page"))
+    ip = request.form.get("ip", "").strip()[:40] or None
+    name = request.form.get("name", "").strip()[:100] or None
+    comment = request.form.get("comment", "").strip()[:200] or None
+    q("INSERT INTO clients(mac, ip, name, comment, iface, updated) VALUES(?,?,?,?,?,?) "
+      "ON CONFLICT(mac) DO UPDATE SET ip=excluded.ip, name=excluded.name, comment=excluded.comment, updated=excluded.updated",
+      (mac, ip, name, comment, "", now()))
+    flash(f"Устройство {mac} сохранено")
+    return redirect(url_for("clients_page"))
+
+
+@app.route("/clients/edit/<path:mac>", methods=["POST"])
+@auth
+def clients_edit(mac):
+    mac = norm_mac(mac)
+    if not mac:
+        flash("Некорректный MAC")
+        return redirect(url_for("clients_page"))
+    ip = request.form.get("ip", "").strip()[:40] or None
+    name = request.form.get("name", "").strip()[:100] or None
+    comment = request.form.get("comment", "").strip()[:200] or None
+    q("UPDATE clients SET ip=?, name=?, comment=?, updated=? WHERE mac=?",
+      (ip, name, comment, now(), mac))
+    flash(f"Устройство {mac} обновлено")
+    return redirect(url_for("clients_page"))
+
+
+@app.route("/clients/delete/<path:mac>", methods=["POST"])
+@auth
+def clients_delete(mac):
+    mac = norm_mac(mac)
+    if not mac:
+        flash("Некорректный MAC")
+        return redirect(url_for("clients_page"))
+    q("DELETE FROM clients WHERE mac=?", (mac,))
+    flash(f"Устройство {mac} удалено")
+    return redirect(url_for("clients_page"))
+
+
+@app.route("/clients/import", methods=["POST"])
+@auth
+def clients_import():
+    """Импорт MAC-таблицы из CSV. Формат: MAC,IP,Имя,Комментарий (заголовок пропускается).
+    Разделитель — запятая или точка с запятой. MAC в любом формате."""
+    f = request.files.get("file")
+    if not f or not f.filename:
+        flash("Выберите CSV-файл")
+        return redirect(url_for("clients_page"))
+    try:
+        raw = f.read().decode("utf-8-sig", errors="replace")
+    except Exception as e:  # noqa: BLE001
+        flash(f"Ошибка чтения файла: {e}")
+        return redirect(url_for("clients_page"))
+    added = updated = errors = 0
+    ts = now()
+    for i, line in enumerate(raw.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        # Пропускаем заголовок
+        if i == 0 and ("mac" in line.lower() or "MAC" in line):
+            continue
+        # Разделитель — ; или , или табуляция
+        parts = re.split(r"[;,\t]", line)
+        if len(parts) < 1:
+            continue
+        mac = norm_mac(parts[0])
+        if not mac:
+            errors += 1
+            continue
+        ip = parts[1].strip()[:40] if len(parts) > 1 and parts[1].strip() else ""
+        name = parts[2].strip()[:100] if len(parts) > 2 and parts[2].strip() else ""
+        comment = parts[3].strip()[:200] if len(parts) > 3 and parts[3].strip() else ""
+        try:
+            existing = q("SELECT 1 FROM clients WHERE mac=?", (mac,), one=True)
+            q("INSERT INTO clients(mac, ip, name, comment, iface, updated) VALUES(?,?,?,?,?,?) "
+              "ON CONFLICT(mac) DO UPDATE SET ip=CASE WHEN excluded.ip!='' THEN excluded.ip ELSE clients.ip END, "
+              "name=CASE WHEN excluded.name!='' THEN excluded.name ELSE clients.name END, "
+              "comment=CASE WHEN excluded.comment!='' THEN excluded.comment ELSE clients.comment END, "
+              "updated=excluded.updated",
+              (mac, ip, name, comment, "", ts))
+            if existing:
+                updated += 1
+            else:
+                added += 1
+        except Exception:  # noqa: BLE001
+            errors += 1
+    msg = f"Импорт: добавлено {added}, обновлено {updated}"
+    if errors:
+        msg += f", ошибок {errors}"
+    flash(msg)
+    return redirect(url_for("clients_page"))
+
+
 # ───────────────────────── Поиск устройств / Петли ─────────────────────────
 def _norm_mac_query(s):
     """Если строка похожа на MAC — нормализуем; иначе возвращаем как есть."""
@@ -3949,6 +4061,7 @@ td .sub.dn{white-space:normal;max-width:340px;line-height:1.3}
 <header><div class="wrap"><div class="brand"><span class="logo">{{ icon('switch') }}</span><span class="bt">Switch Monitor</span></div><nav>
 <a href="{{ url_for('index') }}" class="{{ 'on' if ep in ('index','edit','ports') }}">{{ icon('switch') }}<span class="nav-t">Свичи</span></a>
 <a href="{{ url_for('search') }}" class="{{ 'on' if ep == 'search' }}">{{ icon('search') }}<span class="nav-t">Поиск</span></a>
+<a href="{{ url_for('clients_page') }}" class="{{ 'on' if ep == 'clients_page' }}">{{ icon('list') }}<span class="nav-t">Устройства</span></a>
 <a href="{{ url_for('loops') }}" class="{{ 'on' if ep == 'loops' }}">{{ icon('repeat') }}<span class="nav-t">Петли</span></a>
 <a href="{{ url_for('events') }}" class="{{ 'on' if ep == 'events' }}">{{ icon('scroll') }}<span class="nav-t">Журнал</span></a>
 <a href="{{ url_for('settings') }}" class="{{ 'on' if ep.startswith('settings') or ep.startswith('config') }}">{{ icon('sliders') }}<span class="nav-t">Настройки</span></a>
@@ -4405,6 +4518,79 @@ document.getElementById('switchover-btn').onclick=function(){
 </div>
 {% endblock %}""",
 
+"clients.html": r"""{% extends "base.html" %}{% block body %}
+<div class="card"><h3 class="h">{{ icon('list') }}Устройства ({{ total }})</h3>
+<p class="muted" style="margin-top:0">Список всех известных устройств: MAC, IP, имя, комментарий.
+Часть данных приходит автоматически из MikroTik (ARP/DHCP), часть можно добавить или импортировать вручную.</p>
+<div class="toolbar2">
+<input id="cq" placeholder="Поиск: MAC, IP или имя…" oninput="filt(this.value)">
+<span class="grow"></span>
+<form method="post" action="{{ url_for('config_export') }}" style="display:inline">
+<button type="submit" class="btn" formaction="{{ url_for('clients_page') }}#import">{{ icon('upload') }} Импорт CSV</button>
+</form>
+</div>
+<div class="scroll"><table id="ctab"><thead><tr><th>MAC</th><th>Производитель</th><th>IP</th><th>Имя</th><th>Комментарий</th><th>Обновлено</th><th></th></tr></thead><tbody>
+{% for c in clients %}
+<tr>
+<td class="mono">{{ c.mac }}</td>
+<td><small class="muted">{{ oui_lookup(c.mac) if oui_lookup(c.mac) else '—' }}</small></td>
+<td class="mono">{{ c.ip or '—' }}</td>
+<td>{{ c.name or '—' }}</td>
+<td>{{ c.comment or '—' }}</td>
+<td class="mono"><small>{{ c.updated or '—' }}</small></td>
+<td class="acts">
+<button type="button" class="ib" onclick="edit('{{ c.mac }}','{{ c.ip or '' }}','{{ c.name or '' }}','{{ c.comment or '' }}')" title="Изменить">{{ icon('refresh') }}</button>
+<form method="post" action="{{ url_for('clients_delete', mac=c.mac) }}" style="display:inline" onsubmit="return confirm('Удалить {{ c.mac }}?')">
+<button type="submit" class="ib danger" title="Удалить">{{ icon('trash') if 'trash' in icons else '✕' }}</button>
+</form>
+</td>
+</tr>
+{% else %}
+<tr><td colspan="7" class="empty">Устройств пока нет — добавьте вручную или включите MikroTik в настройках</td></tr>
+{% endfor %}
+</tbody></table></div>
+</div>
+
+<div class="card" id="addform"><h3>{{ icon('plus') }} Добавить устройство</h3>
+<form method="post" action="{{ url_for('clients_add') }}">
+<div class="row2">
+<div><label>MAC *</label><input name="mac" placeholder="AA:BB:CC:DD:EE:FF" required></div>
+<div><label>IP</label><input name="ip" placeholder="192.168.1.50"></div>
+</div>
+<div class="row2">
+<div><label>Имя</label><input name="name" placeholder="printer-3floor"></div>
+<div><label>Комментарий</label><input name="comment" placeholder="HP LaserJet Pro"></div>
+</div>
+<button class="primary">{{ icon('save') }} Сохранить</button>
+</form>
+</div>
+
+<div class="card" id="import"><h3>{{ icon('upload') }} Импорт из CSV</h3>
+<form method="post" action="{{ url_for('clients_import') }}" enctype="multipart/form-data">
+<input type="file" name="file" accept=".csv,.txt" required>
+<small>Формат: <code>MAC,IP,Имя,Комментарий</code> (заголовок пропускается). Разделитель — запятая, точка с запятой или табуляция.
+MAC в любом формате: <code>AA:BB:CC:DD:EE:FF</code>, <code>aabbccddeeff</code>, <code>AA-BB-CC-DD-EE-FF</code>.
+Пустые поля не перезаписывают существующие.</small><br><br>
+<button class="primary">{{ icon('upload') }} Загрузить</button>
+</form>
+</div>
+
+<script>
+function filt(v){v=v.toLowerCase();document.querySelectorAll('#ctab tbody tr').forEach(function(tr){
+tr.style.display=(!v||tr.textContent.toLowerCase().indexOf(v)>-1)?'':'none';});}
+function edit(mac,ip,name,comment){
+var f=document.createElement('form');f.method='post';
+f.action='{{ url_for("clients_edit", mac="PLACEHOLDER") }}'.replace('PLACEHOLDER',mac);
+var h='<div class="row2"><div><label>MAC</label><input value="'+mac+'" disabled></div><div><label>IP</label><input name="ip" value="'+ip+'"></div></div>';
+h+='<div class="row2"><div><label>Имя</label><input name="name" value="'+name+'"></div><div><label>Комментарий</label><input name="comment" value="'+comment+'"></div></div>';
+h+='<button class="primary">Сохранить</button> <a class="btn" href="{{ url_for("clients_page") }}">Отмена</a>';
+f.innerHTML=h;
+var c=document.getElementById('addform');c.innerHTML='<h3>Изменить '+mac+'</h3>';c.appendChild(f);
+c.scrollIntoView();
+}
+</script>
+{% endblock %}""",
+
 "edit.html": r"""{% extends "base.html" %}{% block body %}
 <div class="card narrow"><h3>Редактирование свича</h3>
 <form method="post">
@@ -4600,6 +4786,8 @@ ICONS = {
     "save": '<path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>',
     "info": '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
     "router": '<rect x="2" y="14" width="20" height="7" rx="2"/><path d="M6 18h.01M10 18h.01M15 10v4M17.84 7.17a4 4 0 00-5.66 0M20.66 4.34a8 8 0 00-11.31 0"/>',
+    "list": '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+    "trash": '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/>',
 }
 _SVG = ('<svg class="ic{c}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
         'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{p}</svg>')
@@ -4629,6 +4817,7 @@ _FAV = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><line
         "stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>"
         "<rect x='2' y='7' width='20' height='10' rx='2'/><path d='M6 11v2M10 11v2M14 11v2M18 11v2'/></g></svg>")
 app.jinja_env.globals.update(icon=icon, event_view=event_view,
+                             oui_lookup=oui_lookup,
                              favicon="data:image/svg+xml," + quote(_FAV))
 
 
