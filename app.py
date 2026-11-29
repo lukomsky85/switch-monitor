@@ -4987,6 +4987,18 @@ h3.h{display:flex;align-items:center;gap:8px}h3.h .ic{width:18px;height:18px;col
 details.card>summary{display:flex;align-items:center;gap:8px}
 .toolbar2{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:6px 0 12px}.toolbar2 input{max-width:340px}
 .db-maintenance-btn{min-height:44px}
+.settings-head{display:flex;align-items:center;justify-content:space-between;gap:20px;margin-bottom:18px}
+.settings-head h2{margin:0 0 4px;font-size:24px}.settings-head p{margin:0;color:var(--muted)}
+.settings-save{min-height:44px;flex:none}
+.settings-layout{display:grid;grid-template-columns:210px minmax(0,1fr);gap:20px;align-items:start}
+.settings-nav{position:sticky;top:16px;display:flex;flex-direction:column;gap:4px;min-width:0}
+.settings-tab{display:flex;align-items:center;gap:9px;min-height:44px;padding:10px 12px;border:1px solid transparent;border-radius:8px;color:var(--muted);text-decoration:none;font-weight:600}
+.settings-tab:hover{background:var(--idle-bg);color:var(--text)}
+.settings-tab[aria-selected=true]{background:var(--card);border-color:var(--line);box-shadow:inset 3px 0 0 var(--primary);color:var(--primary)}
+.settings-tab:focus-visible,.settings-panel:focus-visible{outline:3px solid var(--primary);outline-offset:2px}
+.settings-content{min-width:0}.settings-panel[hidden]{display:none}
+.settings-section-head{margin:0 0 16px}.settings-section-head h2{margin:0 0 4px;font-size:20px}.settings-section-head p{margin:0;color:var(--muted)}
+.settings-panel .card:last-child{margin-bottom:0}
 td.cl{white-space:normal;min-width:260px}.cli{padding:2px 0;line-height:1.35}.cli.off{opacity:.72}.cli .mv{color:var(--warn)}
 details.wasd{margin-top:4px}details.wasd summary{cursor:pointer;color:var(--muted);font-size:12.5px}.cli b{margin:0 4px}
 .hid{display:none}.upl{margin-top:10px}.upl .btn{font-size:13px}.diagc{margin:0 0 12px}.diagc td{white-space:normal;vertical-align:top}.dg-ok{color:var(--ok)}.dg-er{color:var(--bad)}
@@ -4996,8 +5008,8 @@ td .sub.dn{white-space:normal;max-width:340px;line-height:1.3}
 .spin{animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}@keyframes pulse{50%{opacity:.4}}
 @media (prefers-reduced-motion:reduce){.spin,.pill.down .ic{animation:none}}
-@media (max-width:560px){.bt,.nav-t{display:none}nav a{padding:8px 10px}}
-@media (max-width:820px){.tiles{grid-template-columns:repeat(2,1fr)}.grid2,.row2{grid-template-columns:1fr}.toolbar #q{width:100%;flex:1 1 100%}}
+@media (max-width:560px){.bt,.nav-t{display:none}nav a{padding:8px 10px}.settings-head{align-items:stretch;flex-direction:column;gap:12px}.settings-head h2{font-size:22px}.settings-save{width:100%;justify-content:center}.settings-tab{padding:9px 11px;font-size:13px}}
+@media (max-width:820px){.tiles{grid-template-columns:repeat(2,1fr)}.grid2,.row2{grid-template-columns:1fr}.toolbar #q{width:100%;flex:1 1 100%}.settings-layout{grid-template-columns:minmax(0,1fr);gap:12px}.settings-nav{position:sticky;top:0;z-index:5;flex-direction:row;overflow-x:auto;overscroll-behavior-inline:contain;scrollbar-width:thin;padding:4px 0 8px;background:var(--bg)}.settings-tab{flex:none}.settings-tab[aria-selected=true]{box-shadow:inset 0 -3px 0 var(--primary)}}
 </style>{% block head %}{% endblock %}</head><body>
 {% set ep = request.endpoint or '' %}
 <header><div class="wrap"><div class="brand"><span class="logo">{{ icon('switch') }}</span><span class="bt">Switch Monitor</span></div><nav>
@@ -5156,16 +5168,21 @@ render();stamp();
 {% endblock %}""",
 
 "settings.html": r"""{% extends "base.html" %}{% block body %}
-<form method="post">
-<div class="grid2">
-<div class="card"><h3 class="h">{{ icon('send') }}Telegram</h3>
-<label>Токен бота</label><input name="tg_token" value="{{ tg_mask }}" placeholder="123456:ABC-DEF..." autocomplete="off">
-<label>Chat ID</label><input name="tg_chat" value="{{ s.tg_chat }}" placeholder="123456789 или -1001234567890">
-<label>Прокси для отправки в Telegram</label>
-<input name="tg_proxy" value="{{ s.tg_proxy }}" placeholder="socks5://user:pass@host:1080" autocomplete="off">
-<small>Форматы: <code>http://host:port</code>, <code>https://host:port</code>, <code>socks5://user:pass@host:port</code>. Пусто — без прокси.</small>
+<div class="settings-head"><div><h2>Настройки</h2><p>Параметры сгруппированы по задачам. Изменения во всех разделах сохраняются одной кнопкой.</p></div>
+<button type="submit" form="settings-form" class="primary settings-save">{{ icon('save') }} Сохранить настройки</button></div>
+<div class="settings-layout">
+<div class="settings-nav" role="tablist" aria-label="Разделы настроек">
+<a class="settings-tab" id="tab-monitoring" href="#panel-monitoring" role="tab" aria-controls="panel-monitoring" aria-selected="true" data-settings-tab="monitoring">{{ icon('activity') }}Мониторинг</a>
+<a class="settings-tab" id="tab-notifications" href="#panel-notifications" role="tab" aria-controls="panel-notifications" aria-selected="false" data-settings-tab="notifications">{{ icon('bell') }}Уведомления</a>
+<a class="settings-tab" id="tab-integrations" href="#panel-integrations" role="tab" aria-controls="panel-integrations" aria-selected="false" data-settings-tab="integrations">{{ icon('plug') }}Интеграции</a>
+<a class="settings-tab" id="tab-cluster" href="#panel-cluster" role="tab" aria-controls="panel-cluster" aria-selected="false" data-settings-tab="cluster">{{ icon('router') }}Кластер</a>
+<a class="settings-tab" id="tab-system" href="#panel-system" role="tab" aria-controls="panel-system" aria-selected="false" data-settings-tab="system">{{ icon('sliders') }}Система</a>
 </div>
-<div class="card"><h3 class="h">{{ icon('activity') }}Мониторинг</h3>
+<div class="settings-content">
+<form method="post" id="settings-form">
+<section class="settings-panel" id="panel-monitoring" role="tabpanel" aria-labelledby="tab-monitoring" tabindex="0" data-settings-panel="monitoring">
+<div class="settings-section-head"><h2>Мониторинг</h2><p>Опрос свичей, события, зависимости и метрики портов.</p></div>
+<div class="grid2"><div class="card"><h3 class="h">{{ icon('activity') }}Мониторинг</h3>
 <label>Интервал проверки, сек (не меньше 5)</label><input type="number" name="interval" value="{{ s.interval }}">
 <label>Порог: неудачных проверок подряд до «упал»</label><input type="number" name="threshold" value="{{ s.threshold }}">
 <small>Одиночная потеря пакета не вызывает тревогу. Тот же порог подтверждает падение и подъём портов.</small>
@@ -5183,8 +5200,14 @@ render();stamp();
 {% else %}<span class="pill up">работает</span>{% endif %}</p>
 <small>Порог: {{ monitor.limit_sec }} с{% if monitor.last_cycle %} · последний успешный цикл: {{ monitor.last_cycle }}{% endif %}{% if monitor.running %} · текущий: {{ monitor.current_cycle_age_sec }} с{% endif %}. На primary зависший опрос делает readiness-check неуспешным для keepalived.</small>
 {% if monitor.last_error %}<p class="dn"><b>Последняя ошибка цикла:</b> {{ monitor.last_error }}</p>{% endif %}
+</div>
+<div class="card"><h3 class="h">{{ icon('activity') }}Зависимости и история</h3>
+<label class="chk"><input type="checkbox" name="parent_suppress" {% if s.parent_suppress == '1' %}checked{% endif %}> Подавлять тревоги о детях, когда упал родитель</label>
+<small>Если родительский свич в статусе «down», падения его дочерних не алертятся — пишутся в журнал с пометкой «родитель недоступен». Дерево зависимостей задаётся в карточке свича (поле «Родительский свич»).</small>
+<label class="chk"><input type="checkbox" name="uptime_track" {% if s.uptime_track == '1' %}checked{% endif %}> Писать историю доступности для графиков</label>
+<label>Разрешение истории, минут (не чаще)</label><input type="number" name="uptime_resolution" value="{{ s.uptime_resolution }}" min="1">
+<small>Хранится 35 дней. На странице «Изменить свич» — SVG-график доступности и задержки ping за 30 дней.</small>
 </div></div>
-
 <div class="card" style="margin-top:16px"><h3 class="h">{{ icon('activity') }}Новые устройства и петли</h3>
 <p class="muted" style="margin-top:0">Тревоги в Telegram о несанкционированных подключениях и проблемах в сети.</p>
 <div class="grid2"><div>
@@ -5200,7 +5223,6 @@ render();stamp();
 </div></div>
 <small>Все события попадают в <a href="{{ url_for('events') }}">журнал</a> и на отдельную <a href="{{ url_for('loops') }}">страницу петель</a>.</small>
 </div>
-
 <div class="card" style="margin-top:16px"><h3 class="h">{{ icon('gauge') }}Трафик и ошибки на портах</h3>
 <p class="muted" style="margin-top:0">Счётчики ifInOctets/ifOutOctets, ifInErrors/ifOutErrors, ifInDiscards/ifOutDiscards. Для SNMP v2c используются 64-битные HC-счётчики.</p>
 <div class="grid2"><div>
@@ -5211,15 +5233,26 @@ render();stamp();
 <small>Только для поднятых портов из списка «Следить».</small>
 </div></div>
 </div>
+</section>
+<section class="settings-panel" id="panel-notifications" role="tabpanel" aria-labelledby="tab-notifications" tabindex="0" data-settings-panel="notifications">
+<div class="settings-section-head"><h2>Уведомления</h2><p>Telegram, команды бота, ежедневные отчёты и проверка доставки.</p></div>
+<div class="grid2"><div class="card"><h3 class="h">{{ icon('send') }}Telegram</h3>
+<label>Токен бота</label><input name="tg_token" value="{{ tg_mask }}" placeholder="123456:ABC-DEF..." autocomplete="off">
+<label>Chat ID</label><input name="tg_chat" value="{{ s.tg_chat }}" placeholder="123456789 или -1001234567890">
+<label>Прокси для отправки в Telegram</label>
+<input name="tg_proxy" value="{{ s.tg_proxy }}" placeholder="socks5://user:pass@host:1080" autocomplete="off">
+<small>Форматы: <code>http://host:port</code>, <code>https://host:port</code>, <code>socks5://user:pass@host:port</code>. Пусто — без прокси.</small>
+</div>
 
-<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('bell') }}Зависимости, бот и ежедневный отчёт</h3>
-<div class="grid2"><div>
-<label class="chk"><input type="checkbox" name="parent_suppress" {% if s.parent_suppress == '1' %}checked{% endif %}> Подавлять тревоги о детях, когда упал родитель</label>
-<small>Если родительский свич в статусе «down», падения его дочерних не алертятся — пишутся в журнал с пометкой «родитель недоступен». Дерево зависимостей задаётся в карточке свича (поле «Родительский свич»).</small>
-<label class="chk"><input type="checkbox" name="uptime_track" {% if s.uptime_track == '1' %}checked{% endif %}> Писать историю доступности для графиков</label>
-<label>Разрешение истории, минут (не чаще)</label><input type="number" name="uptime_resolution" value="{{ s.uptime_resolution }}" min="1">
-<small>Хранится 35 дней. На странице «Изменить свич» — SVG-график доступности и задержки ping за 30 дней.</small>
-</div><div>
+<div class="card"><h3 class="h">{{ icon('bell') }}Проверка Telegram</h3>
+<p class="muted" style="margin-top:0">Сначала сохраните настройки.</p>
+<button type="submit" form="settings-test-form" class="btn">{{ icon('send') }} Отправить тестовое сообщение</button>
+<button type="submit" form="settings-chats-form" class="btn">{{ icon('search') }} Найти Chat ID</button>
+<p><small>Чтобы найти Chat ID, сначала напишите боту сообщение (в группе — добавьте бота и напишите там).</small></p>
+{% if pending %}<p>В очереди на отправку: <b>{{ pending }}</b> (уйдут, когда Telegram станет доступен)</p>{% endif %}
+{% if last_error %}<p class="dn">Последняя ошибка отправки: {{ last_error }}</p>{% endif %}</div>
+</div>
+<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('bell') }}Telegram-бот и ежедневный отчёт</h3>
 <label class="chk"><input type="checkbox" name="tg_bot_enabled" {% if s.tg_bot_enabled == '1' %}checked{% endif %}> Принимать команды бота в Telegram</label>
 <small>Команды: <code>/status</code> — сводка, <code>/down</code> — упавшие, <code>/find MAC</code> — поиск, <code>/help</code> — подсказка.</small>
 <label>Частота polling getUpdates, сек</label><input type="number" name="tg_bot_poll" value="{{ s.tg_bot_poll }}" min="2">
@@ -5227,9 +5260,30 @@ render();stamp();
 <label class="chk"><input type="checkbox" name="daily_report" {% if s.daily_report == '1' %}checked{% endif %}> Ежедневный отчёт в Telegram</label>
 <label>Час отправки (0-23)</label><input type="number" name="daily_report_hour" value="{{ s.daily_report_hour }}" min="0" max="23">
 <small>Сводка: что падало, нестабильные порты, новые устройства, доступность &lt; 99%. <a href="{{ url_for('daily_preview') }}" target="_blank">Предпросмотр сейчас</a>.</small>
-</div></div>
 </div>
-
+</section>
+<section class="settings-panel" id="panel-integrations" role="tabpanel" aria-labelledby="tab-integrations" tabindex="0" data-settings-panel="integrations">
+<div class="settings-section-head"><h2>Интеграции</h2><p>Данные MikroTik и мгновенные SNMP Traps от оборудования.</p></div>
+<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('router') }}MikroTik — IP и имена клиентов</h3>
+<p class="muted" style="margin-top:0">Свич знает MAC-адреса на портах, а MikroTik (ARP + DHCP) подсказывает, какому IP и имени принадлежит каждый MAC.
+Они показываются на странице «Порты».</p>
+<label class="chk" style="margin:0 0 6px"><input type="checkbox" name="mt_enabled" {% if s.mt_enabled == '1' %}checked{% endif %}> Включить интеграцию</label>
+<div class="grid2"><div>
+<label>Адрес MikroTik</label><input name="mt_host" value="{{ s.mt_host }}" placeholder="192.168.1.1" autocomplete="off">
+<label>Порт API</label><input type="number" name="mt_port" value="{{ s.mt_port }}">
+<label class="chk"><input type="checkbox" name="mt_tls" {% if s.mt_tls == '1' %}checked{% endif %}> TLS (api-ssl, обычно порт 8729)</label>
+</div><div>
+<label>Пользователь</label><input name="mt_user" value="{{ s.mt_user }}" placeholder="monitor" autocomplete="off">
+<label>Пароль</label><input type="password" name="mt_pass" value="{{ mt_mask }}" autocomplete="new-password">
+<label>Обновлять данные, сек (не меньше 15)</label><input type="number" name="mt_refresh" value="{{ s.mt_refresh }}">
+<label>Кодировка русского текста на роутере</label>
+<select name="mt_encoding">{% for v, t in mt_encs %}<option value="{{ v }}" {% if s.mt_encoding == v %}selected{% endif %}>{{ t }}</option>{% endfor %}</select>
+</div></div>
+<p><button class="btn" formaction="{{ url_for('settings_mt_test') }}">{{ icon('activity') }} Сохранить MikroTik и проверить подключение</button></p>
+<small>Рекомендуем отдельного пользователя только на чтение: <code>/user add name=monitor group=read password=...</code>.
+Включите API: <code>/ip service enable api</code> и ограничьте доступ адресом этого сервера (<code>/ip service set api address=…</code>). Нужен RouterOS 6.x или 7.x.</small>
+{% if mt_last %}<p style="margin-bottom:0">Последнее обновление: <b>{{ mt_last }}</b></p>{% endif %}
+{% if mt_err %}<p class="dn" style="margin-bottom:0">Ошибка: {{ mt_err }}</p>{% endif %}</div>
 <div class="card" style="margin-top:16px"><h3 class="h">{{ icon('bell') }}SNMP Traps (мгновенные уведомления от свичей)</h3>
 <p class="muted" style="margin-top:0">Свичи сами присылают trap при падении/поднятии порта, перезагрузке, ошибке SNMP-аутентификации.
 Приложение слушает UDP/{{ trap_port }} и сразу алертит в Telegram — не дожидаясь следующего цикла опроса (по умолчанию 30 с).</p>
@@ -5249,7 +5303,9 @@ render();stamp();
 <small>На Linux-сервере: в systemd-unit должна быть capability <code>CAP_NET_BIND_SERVICE</code> (порт 162 &lt; 1024). install.sh добавляет её автоматически. Если порт занят snmpd — используйте <code>SNMP_TRAP_PORT=1162</code> + iptables redirect.</small>
 </div></div>
 </div>
-
+</section>
+<section class="settings-panel" id="panel-cluster" role="tabpanel" aria-labelledby="tab-cluster" tabindex="0" data-settings-panel="cluster">
+<div class="settings-section-head"><h2>Кластер</h2><p>Роль текущего узла, состояние репликации и контролируемый switchover.</p></div>
 <div class="card" style="margin-top:16px"><h3 class="h">{{ icon('router') }}Кластер (active-passive HA)</h3>
 <p class="muted" style="margin-top:0">У каждого узла своя локальная SQLite-БД. keepalived назначает primary вместе с VIP, а standby получает согласованные снимки БД по HTTP(S). NFS и sshfs не нужны.</p>
 <div class="grid2"><div>
@@ -5259,9 +5315,7 @@ render();stamp();
 {% else %}<span class="pill unknown">STANDBY / READ-ONLY</span>{% endif %}</p>
 {% if cluster_enabled %}<p><b>Узлов в кластере:</b> {{ cluster_nodes|length }}</p>{% endif %}
 {% if cluster_enabled and cluster_am_primary %}
-<form method="post" action="{{ url_for('api_cluster_switchover') }}" id="swform" style="margin-top:8px">
-<button type="button" class="btn" id="switchover-btn">{{ icon('repeat') }} Переключить primary и VIP</button>
-</form>
+<div style="margin-top:8px"><button type="button" class="btn" id="switchover-btn">{{ icon('repeat') }} Переключить primary и VIP</button></div>
 <script>
 document.getElementById('switchover-btn').onclick=function(){
  if(!confirm('Переключить primary и VIP на резервный узел?\\n\\nСначала будет проверен живой VRRP BACKUP и принудительно отправлен свежий снимок БД. При ошибке переключение отменяется.\\nЭтот узел временно перейдёт в FAULT. Автоматического возврата не будет (nopreempt).\\n\\nПродолжить?'))return;
@@ -5312,38 +5366,18 @@ document.getElementById('switchover-btn').onclick=function(){
 <p class="muted">Кластер выключен. Для одиночного узла репликация и VRRP не требуются.</p>
 {% endif %}
 </div>
-
+</section>
+</form>
+<section class="settings-panel" id="panel-system" role="tabpanel" aria-labelledby="tab-system" tabindex="0" data-settings-panel="system">
+<div class="settings-section-head"><h2>Система</h2><p>Обновления, обслуживание SQLite, резервные копии и перенос конфигурации.</p></div>
 <div class="card" style="margin-top:16px"><h3 class="h">{{ icon('refresh') }}Обновление через Git</h3>
 <div class="grid2"><div>
-<label class="chk"><input type="checkbox" name="auto_update" {% if s.auto_update == '1' %}checked{% endif %}> Автоматически проверять и применять обновления</label>
-<label>Интервал проверки, часов (не меньше 1)</label><input type="number" name="update_check_interval_h" value="{{ s.update_check_interval_h }}" min="1">
+<label class="chk"><input type="checkbox" name="auto_update" form="settings-form" {% if s.auto_update == '1' %}checked{% endif %}> Автоматически проверять и применять обновления</label>
+<label>Интервал проверки, часов (не меньше 1)</label><input type="number" name="update_check_interval_h" form="settings-form" value="{{ s.update_check_interval_h }}" min="1">
 <small>Primary последовательно обновляет все standby, проверяет их перезапуск и коммит, затем обновляет себя. Перед изменением кода каждый узел создаёт копию БД. После обновления доступен откат всего кластера.</small>
 </div><div id="gitinfo">
 <small class="muted">Загрузка информации о репозитории…</small>
 </div></div></div>
-
-<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('router') }}MikroTik — IP и имена клиентов</h3>
-<p class="muted" style="margin-top:0">Свич знает MAC-адреса на портах, а MikroTik (ARP + DHCP) подсказывает, какому IP и имени принадлежит каждый MAC.
-Они показываются на странице «Порты».</p>
-<label class="chk" style="margin:0 0 6px"><input type="checkbox" name="mt_enabled" {% if s.mt_enabled == '1' %}checked{% endif %}> Включить интеграцию</label>
-<div class="grid2"><div>
-<label>Адрес MikroTik</label><input name="mt_host" value="{{ s.mt_host }}" placeholder="192.168.1.1" autocomplete="off">
-<label>Порт API</label><input type="number" name="mt_port" value="{{ s.mt_port }}">
-<label class="chk"><input type="checkbox" name="mt_tls" {% if s.mt_tls == '1' %}checked{% endif %}> TLS (api-ssl, обычно порт 8729)</label>
-</div><div>
-<label>Пользователь</label><input name="mt_user" value="{{ s.mt_user }}" placeholder="monitor" autocomplete="off">
-<label>Пароль</label><input type="password" name="mt_pass" value="{{ mt_mask }}" autocomplete="new-password">
-<label>Обновлять данные, сек (не меньше 15)</label><input type="number" name="mt_refresh" value="{{ s.mt_refresh }}">
-<label>Кодировка русского текста на роутере</label>
-<select name="mt_encoding">{% for v, t in mt_encs %}<option value="{{ v }}" {% if s.mt_encoding == v %}selected{% endif %}>{{ t }}</option>{% endfor %}</select>
-</div></div>
-<p><button class="btn" formaction="{{ url_for('settings_mt_test') }}">{{ icon('activity') }} Сохранить MikroTik и проверить подключение</button></p>
-<small>Рекомендуем отдельного пользователя только на чтение: <code>/user add name=monitor group=read password=...</code>.
-Включите API: <code>/ip service enable api</code> и ограничьте доступ адресом этого сервера (<code>/ip service set api address=…</code>). Нужен RouterOS 6.x или 7.x.</small>
-{% if mt_last %}<p style="margin-bottom:0">Последнее обновление: <b>{{ mt_last }}</b></p>{% endif %}
-{% if mt_err %}<p class="dn" style="margin-bottom:0">Ошибка: {{ mt_err }}</p>{% endif %}</div>
-<p></p><button class="primary">{{ icon('save') }} Сохранить настройки</button>
-</form>
 <div class="card" style="margin-top:16px"><h3 class="h">{{ icon('activity') }}Обслуживание SQLite</h3>
 <div class="grid2"><div>
 {% if db.ok %}
@@ -5385,15 +5419,8 @@ document.getElementById('switchover-btn').onclick=function(){
  };});
 })();
 </script>
-<div class="grid2" style="margin-top:16px">
-<div class="card"><h3 class="h">{{ icon('bell') }}Проверка Telegram</h3>
-<p class="muted" style="margin-top:0">Сначала сохраните настройки.</p>
-<form method="post" action="{{ url_for('settings_test') }}" style="display:inline"><button class="btn">{{ icon('send') }} Отправить тестовое сообщение</button></form>
-<form method="post" action="{{ url_for('settings_chats') }}" style="display:inline"><button class="btn">{{ icon('search') }} Найти Chat ID</button></form>
-<p><small>Чтобы найти Chat ID, сначала напишите боту сообщение (в группе — добавьте бота и напишите там).</small></p>
-{% if pending %}<p>В очереди на отправку: <b>{{ pending }}</b> (уйдут, когда Telegram станет доступен)</p>{% endif %}
-{% if last_error %}<p class="dn">Последняя ошибка отправки: {{ last_error }}</p>{% endif %}</div>
-<div class="card"><h3 class="h">{{ icon('repeat') }}Перенос конфигурации</h3>
+
+<div class="grid2" style="margin-top:16px"><div class="card"><h3 class="h">{{ icon('repeat') }}Перенос конфигурации</h3>
 <p class="muted" style="margin-top:0">Список свичей и настройки можно перенести на другой сервер.</p>
 <form method="get" action="{{ url_for('config_export') }}">
 <label class="chk" style="margin-top:0"><input type="checkbox" name="settings" value="1"> Включить токен бота, Chat ID, прокси и пароль MikroTik</label>
@@ -5406,11 +5433,51 @@ document.getElementById('switchover-btn').onclick=function(){
 <label class="chk" style="margin-top:0"><input type="radio" name="mode" value="replace"> Заменить все свичи данными из файла</label>
 <label class="chk" style="margin-top:0"><input type="checkbox" name="with_settings" value="1"> Загрузить также настройки Telegram и мониторинга</label>
 <button class="btn primary">{{ icon('upload') }} Загрузить конфигурацию</button></form></div>
-</div>
 <div class="card"><h3 class="h">{{ icon('save') }}Резервные копии и восстановление</h3>
 <p class="muted" style="margin-top:0">Автоматические и ручные снимки всей БД, скачивание архивов и восстановление с обязательной спасательной копией.</p>
 <a class="btn primary" href="{{ url_for('backups_page') }}">{{ icon('save') }} Открыть резервные копии</a>
 </div>
+</div>
+</section>
+</div></div>
+<form method="post" action="{{ url_for('settings_test') }}" id="settings-test-form"></form>
+<form method="post" action="{{ url_for('settings_chats') }}" id="settings-chats-form"></form>
+<script>
+(function(){
+ var tabs=Array.from(document.querySelectorAll('[data-settings-tab]'));
+ var panels=Array.from(document.querySelectorAll('[data-settings-panel]'));
+ if(!tabs.length)return;
+ var current='monitoring';
+ function activate(key,updateHash){
+  if(!panels.some(function(p){return p.getAttribute('data-settings-panel')===key;}))key='monitoring';
+  current=key;
+  tabs.forEach(function(t){var on=t.getAttribute('data-settings-tab')===key;t.setAttribute('aria-selected',on?'true':'false');t.tabIndex=on?0:-1;});
+  panels.forEach(function(p){p.hidden=p.getAttribute('data-settings-panel')!==key;});
+  try{localStorage.setItem('sm_settings_section',key);}catch(e){}
+  if(updateHash)history.replaceState(null,'','#panel-'+key);
+ }
+ tabs.forEach(function(tab,index){
+  tab.addEventListener('click',function(e){e.preventDefault();activate(tab.getAttribute('data-settings-tab'),true);});
+  tab.addEventListener('keydown',function(e){
+   var next=null;
+   if(e.key==='ArrowRight'||e.key==='ArrowDown')next=(index+1)%tabs.length;
+   else if(e.key==='ArrowLeft'||e.key==='ArrowUp')next=(index+tabs.length-1)%tabs.length;
+   else if(e.key==='Home')next=0;else if(e.key==='End')next=tabs.length-1;else return;
+   e.preventDefault();var key=tabs[next].getAttribute('data-settings-tab');activate(key,true);tabs[next].focus();
+  });
+ });
+ var hash=location.hash.replace('#panel-',''),saved='';
+ try{saved=localStorage.getItem('sm_settings_section')||'';}catch(e){}
+ activate(hash||saved||'monitoring',false);
+ window.addEventListener('hashchange',function(){activate(location.hash.replace('#panel-',''),false);});
+ var form=document.getElementById('settings-form');
+ form.addEventListener('invalid',function(e){
+  var panel=e.target.closest('[data-settings-panel]');
+  if(panel)activate(panel.getAttribute('data-settings-panel'),true);
+ },true);
+ form.addEventListener('submit',function(){try{localStorage.setItem('sm_settings_section',current);}catch(e){}});
+})();
+</script>
 <script>
 // Git-обновление: AJAX-загрузка информации о репозитории
 (function(){
