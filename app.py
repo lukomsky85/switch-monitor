@@ -131,15 +131,23 @@ CLUSTER_SWITCHOVER_FILE = os.environ.get(
     "CLUSTER_SWITCHOVER_FILE", os.path.join(os.path.dirname(DB_PATH), "cluster-switchover"))
 CLUSTER_REPLICATION_INTERVAL = max(5, int(os.environ.get("CLUSTER_REPLICATION_INTERVAL", "30")))
 CLUSTER_REPLICATION_TIMEOUT = max(5, int(os.environ.get("CLUSTER_REPLICATION_TIMEOUT", "60")))
+CLUSTER_REPLICATION_STALE_AFTER = max(30, int(os.environ.get(
+    "CLUSTER_REPLICATION_STALE_AFTER", str(max(90, CLUSTER_REPLICATION_INTERVAL * 3)))))
 CLUSTER_MAX_SNAPSHOT_BYTES = int(os.environ.get("CLUSTER_MAX_SNAPSHOT_BYTES", str(2 * 1024 ** 3)))
 CLUSTER_TLS_VERIFY = os.environ.get("CLUSTER_TLS_VERIFY", "1").strip() != "0"
+MONITOR_STALE_AFTER = max(0, int(os.environ.get("MONITOR_STALE_AFTER", "0")))
 _cluster_role_cache = {"role": "UNKNOWN", "ts": 0.0}
+_cluster_primary_since = time.monotonic()
 _cluster_peer_cache = {}
 _cluster_replication_lock = threading.Lock()
+_cluster_replication_mono = {"last_attempt": 0.0, "last_success": 0.0}
 _cluster_replication = {
     "last_attempt": "", "last_success": "", "last_error": "",
     "source": "", "bytes": 0, "snapshots": 0, "last_snapshot_sha256": "",
 }
+_cluster_switchover_lock = threading.Lock()
+_cluster_switchover_in_progress = False
+MONITOR_WAKE = threading.Event()
 
 HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.\-]*[A-Za-z0-9])?$")
 IS_WIN = platform.system().lower() == "windows"
@@ -174,6 +182,13 @@ def csrf_guard():
 @app.before_request
 def standby_write_guard():
     """Изменения принимает только primary, иначе локальные БД узлов разойдутся."""
+    if request.path == "/api/cluster/replicate" and request.method == "POST":
+        return None                          # внутренний Bearer endpoint; сам применяет снимок только на standby
+    if request.method not in ("GET", "HEAD", "OPTIONS") and _cluster_switchover_in_progress:
+        msg = "Выполняется контролируемый switchover; изменения временно приостановлены."
+        if request.path.startswith("/api/"):
+            return jsonify(ok=False, err=msg), 409
+        return Response(msg, 409)
     if (request.method in ("GET", "HEAD", "OPTIONS") or not CLUSTER_ENABLED
             or cluster_am_i_primary()):
         return None
@@ -298,7 +313,7 @@ def now():
 
 
 # ───────────────────────── Кластер: VRRP-роль и HTTP-репликация ─────────────────────────
-_CLUSTER_VERSION = "v4-local-replica"
+_CLUSTER_VERSION = "v5-ha-watchdog"
 _CLUSTER_STARTED = now()
 
 
@@ -316,6 +331,7 @@ def _my_ip():
 
 def _cluster_role():
     """Текущее состояние VRRP. Только файл notify-скрипта keepalived задаёт роль."""
+    global _cluster_primary_since
     if not CLUSTER_ENABLED:
         return "MASTER"
     if time.monotonic() - _cluster_role_cache["ts"] < 1:
@@ -327,7 +343,11 @@ def _cluster_role():
             role = "UNKNOWN"
     except (OSError, ValueError):
         role = "UNKNOWN"                 # fail closed: до notify от keepalived не опрашиваем сеть
+    previous = _cluster_role_cache["role"]
     _cluster_role_cache.update(role=role, ts=time.monotonic())
+    if role != previous and role == "MASTER":
+        _cluster_primary_since = time.monotonic()
+        MONITOR_WAKE.set()             # не ждём старый интервал сна после повышения standby
     return role
 
 
@@ -337,7 +357,20 @@ def cluster_am_i_primary():
 
 
 def cluster_replication_status():
-    return dict(_cluster_replication)
+    """Свежесть последнего успешного снимка; на primary входящая реплика не требуется."""
+    out = dict(_cluster_replication)
+    required = CLUSTER_ENABLED and not cluster_am_i_primary()
+    success_ts = _cluster_replication_mono["last_success"]
+    attempt_ts = _cluster_replication_mono["last_attempt"]
+    age = max(0, int(time.monotonic() - success_ts)) if success_ts else None
+    attempt_age = max(0, int(time.monotonic() - attempt_ts)) if attempt_ts else None
+    stale = required and (age is None or age > CLUSTER_REPLICATION_STALE_AFTER)
+    out.update(
+        required=required, age_sec=age, last_attempt_age_sec=attempt_age,
+        max_age_sec=CLUSTER_REPLICATION_STALE_AFTER, stale=stale,
+        healthy=not stale, in_progress=_cluster_replication_lock.locked(),
+    )
+    return out
 
 
 def cluster_auth(f):
@@ -355,13 +388,24 @@ def cluster_auth(f):
 
 
 def _cluster_local_info():
+    db_ready = True
+    db_error = ""
+    try:
+        q("SELECT count(*) FROM sqlite_master", one=True)
+    except Exception as e:  # noqa: BLE001
+        db_ready = False
+        db_error = str(e)
     return {
         "node_id": CLUSTER_NODE_ID,
         "hostname": socket.gethostname(),
         "ip": _my_ip(),
         "is_primary": cluster_am_i_primary(),
+        "vrrp_role": _cluster_role(),
         "version": _CLUSTER_VERSION,
         "started_at": _CLUSTER_STARTED,
+        "db_ready": db_ready,
+        "db_error": db_error,
+        "replication": cluster_replication_status(),
     }
 
 
@@ -377,8 +421,19 @@ def _cluster_get(peer, path, stream=False, timeout=None):
     )
 
 
-def _cluster_poll_peers():
-    """Обновляет кэш состояния соседей; standby забирает снимок у одного primary."""
+def _cluster_post(peer, path, timeout=None):
+    if not CLUSTER_SECRET:
+        raise RuntimeError("CLUSTER_SECRET не задан")
+    return requests.post(
+        peer.rstrip("/") + path,
+        headers={"Authorization": "Bearer " + CLUSTER_SECRET},
+        timeout=timeout or (3, CLUSTER_REPLICATION_TIMEOUT * 2 + 15),
+        verify=CLUSTER_TLS_VERIFY,
+    )
+
+
+def _cluster_poll_peers(force=False):
+    """Обновляет heartbeat; на standby забирает снимок у единственного primary."""
     primary_peers = []
     for peer in CLUSTER_PEERS:
         try:
@@ -387,6 +442,8 @@ def _cluster_poll_peers():
             info = r.json()
             if not info.get("node_id") or info["node_id"] == CLUSTER_NODE_ID:
                 raise ValueError("сосед вернул пустой или совпадающий node_id")
+            if info.get("db_ready") is False:
+                raise ValueError("локальная БД соседа недоступна: " + info.get("db_error", ""))
             info.update(_seen=time.time(), _received=now(), _error="")
             _cluster_peer_cache[peer] = info
             if info.get("is_primary"):
@@ -395,12 +452,16 @@ def _cluster_poll_peers():
             old = dict(_cluster_peer_cache.get(peer, {}))
             old["_error"] = str(e)
             _cluster_peer_cache[peer] = old
-    if cluster_am_i_primary() or not primary_peers:
-        return
+    if cluster_am_i_primary():
+        return False
+    if not primary_peers:
+        if force:
+            _cluster_replication["last_error"] = f"{now()} — доступный primary не найден"
+        return False
     if len(primary_peers) > 1:
         _cluster_replication["last_error"] = f"{now()} — несколько primary; репликация приостановлена"
-        return
-    _cluster_replicate(primary_peers[0])
+        return False
+    return _cluster_replicate(primary_peers[0], force=force)
 
 
 def _cluster_apply_snapshot(path):
@@ -427,15 +488,20 @@ def _cluster_apply_snapshot(path):
             dst.close()
 
 
-def _cluster_replicate(peer):
-    """Скачивает, проверяет SHA-256/integrity_check и применяет один снимок."""
-    if not _cluster_replication_lock.acquire(blocking=False):
-        return
+def _cluster_replicate(peer, force=False):
+    """Скачивает и применяет снимок; force ждёт текущую репликацию и делает новую."""
+    if force:
+        acquired = _cluster_replication_lock.acquire(timeout=CLUSTER_REPLICATION_TIMEOUT)
+    else:
+        acquired = _cluster_replication_lock.acquire(blocking=False)
+    if not acquired:
+        return False
     tmp = ""
     try:
         if cluster_am_i_primary():
-            return
+            return False
         _cluster_replication["last_attempt"] = now()
+        _cluster_replication_mono["last_attempt"] = time.monotonic()
         fd, tmp = tempfile.mkstemp(prefix=".replica-", dir=os.path.dirname(DB_PATH))
         digest = hashlib.sha256()
         size = 0
@@ -461,16 +527,21 @@ def _cluster_replicate(peer):
         _cluster_replication.update(source=peer, bytes=size, last_error="")
         if digest.hexdigest() == _cluster_replication["last_snapshot_sha256"]:
             _cluster_replication["last_success"] = now()
-            return
+            _cluster_replication_mono["last_success"] = time.monotonic()
+            return True
         if not cluster_am_i_primary():
             _cluster_apply_snapshot(tmp)
             _cluster_replication.update(
                 last_success=now(), last_error="", last_snapshot_sha256=digest.hexdigest(),
                 snapshots=_cluster_replication["snapshots"] + 1)
+            _cluster_replication_mono["last_success"] = time.monotonic()
             print(f"cluster: реплика от {peer} применена ({size} байт)")
+            return True
+        return False
     except Exception as e:  # noqa: BLE001 — ошибка репликации не должна остановить standby
         _cluster_replication["last_error"] = f"{now()} — {e}"
         print("cluster replication error:", e)
+        return False
     finally:
         if tmp:
             try:
@@ -483,7 +554,8 @@ def _cluster_replicate(peer):
 def cluster_status():
     """Локальный узел + последнее состояние HTTP-соседей, без записей в БД."""
     me = _cluster_local_info()
-    me.update(last_heartbeat=now(), age_sec=0, alive=True, is_me=True, error="")
+    me.update(last_heartbeat=now(), age_sec=0, alive=True, is_me=True,
+              error=me.get("db_error", ""))
     out = [me]
     alive_ttl = max(15, CLUSTER_REPLICATION_INTERVAL * 3)
     for peer in CLUSTER_PEERS:
@@ -497,13 +569,68 @@ def cluster_status():
             "last_heartbeat": cached.get("_received", ""),
             "age_sec": age,
             "is_primary": bool(cached.get("is_primary")),
+            "vrrp_role": cached.get("vrrp_role", "UNKNOWN"),
             "alive": age >= 0 and age < alive_ttl,
             "is_me": False,
             "version": cached.get("version", ""),
             "started_at": cached.get("started_at", ""),
+            "db_ready": cached.get("db_ready", False),
+            "db_error": cached.get("db_error", ""),
+            "replication": cached.get("replication", {}),
             "error": cached.get("_error", ""),
         })
     return out
+
+
+def cluster_switchover_target():
+    """Живой VRRP BACKUP с читаемой БД и свежей репликой; heartbeat запрашивается заново."""
+    if not CLUSTER_PEERS:
+        raise RuntimeError("не настроен ни один соседний узел")
+    candidates = []
+    errors = []
+    for peer in CLUSTER_PEERS:
+        try:
+            r = _cluster_get(peer, "/api/cluster/peer", timeout=(3, 5))
+            r.raise_for_status()
+            info = r.json()
+            node = info.get("node_id") or urlparse(peer).netloc
+            if info.get("is_primary"):
+                raise RuntimeError(f"{node} тоже сообщает PRIMARY — обнаружен split-brain")
+            if info.get("vrrp_role") != "BACKUP":
+                raise RuntimeError(f"{node} имеет состояние {info.get('vrrp_role', 'UNKNOWN')}, нужно BACKUP")
+            if not info.get("db_ready"):
+                raise RuntimeError(f"{node}: локальная БД не готова")
+            replication = info.get("replication") or {}
+            if replication.get("stale") or not replication.get("healthy"):
+                age = replication.get("age_sec")
+                age_text = "копии ещё не было" if age is None else f"возраст {age} с"
+                raise RuntimeError(f"{node}: реплика устарела ({age_text})")
+            candidates.append((peer, info))
+        except Exception as e:  # noqa: BLE001
+            if "split-brain" in str(e):
+                raise
+            errors.append(str(e))
+    if not candidates:
+        raise RuntimeError("нет готового standby: " + "; ".join(errors))
+    candidates.sort(key=lambda item: item[1]["replication"].get("age_sec")
+                    if item[1]["replication"].get("age_sec") is not None else 10 ** 9)
+    return candidates[0]
+
+
+def cluster_force_peer_sync(peer):
+    """Standby обязан получить новый снимок непосредственно перед освобождением primary."""
+    r = _cluster_post(peer, "/api/cluster/replicate")
+    try:
+        info = r.json()
+    except ValueError:
+        info = {}
+    if r.status_code != 200 or not info.get("ok"):
+        raise RuntimeError("принудительная репликация не удалась: " +
+                           (info.get("err") or f"HTTP {r.status_code}"))
+    replication = info.get("replication") or {}
+    if replication.get("stale") or not replication.get("healthy"):
+        raise RuntimeError("standby после синхронизации всё ещё имеет устаревшую реплику")
+    return info
 
 
 def cluster_release_primary():
@@ -3150,18 +3277,73 @@ def run_checks():
 
 
 CHECK_LOCK = threading.Lock()
-
-
+MONITOR_PROCESS_STARTED = time.monotonic()
 LAST_CYCLE = None
+LAST_CYCLE_MONOTONIC = None
+CYCLE_STARTED = ""
+CYCLE_STARTED_MONOTONIC = None
+LAST_CYCLE_ERROR = ""
+CYCLES_TOTAL = 0
 
 
 def cycle():
     """Один полный цикл: проверка всех свичей + отправка очереди в Telegram."""
-    global LAST_CYCLE
+    global LAST_CYCLE, LAST_CYCLE_MONOTONIC, CYCLE_STARTED, CYCLE_STARTED_MONOTONIC
+    global LAST_CYCLE_ERROR, CYCLES_TOTAL
     with CHECK_LOCK:
-        run_checks()
-        flush_outbox()
-        LAST_CYCLE = time.time()
+        CYCLE_STARTED = now()
+        CYCLE_STARTED_MONOTONIC = time.monotonic()
+        try:
+            run_checks()
+            flush_outbox()
+            LAST_CYCLE = time.time()
+            LAST_CYCLE_MONOTONIC = time.monotonic()
+            LAST_CYCLE_ERROR = ""
+        except Exception as e:  # noqa: BLE001
+            LAST_CYCLE_ERROR = f"{now()} — {e}"
+            raise
+        finally:
+            CYCLE_STARTED = ""
+            CYCLE_STARTED_MONOTONIC = None
+            CYCLES_TOTAL += 1
+
+
+def monitor_health():
+    """Watchdog незавершённого опроса: LAST_CYCLE сам по себе зависший lock не замечает."""
+    try:
+        interval = max(5, int(get_settings()["interval"]))
+    except (ValueError, TypeError):
+        interval = 30
+    limit = MONITOR_STALE_AFTER or interval * 3 + 60
+    current_mono = time.monotonic()
+    running = CYCLE_STARTED_MONOTONIC is not None
+    if running:
+        reference = CYCLE_STARTED_MONOTONIC
+    elif LAST_CYCLE_MONOTONIC is not None:
+        reference = LAST_CYCLE_MONOTONIC
+    else:
+        reference = MONITOR_PROCESS_STARTED
+    age = max(0, int(current_mono - reference))
+    last_age = (max(0, int(current_mono - LAST_CYCLE_MONOTONIC))
+                if LAST_CYCLE_MONOTONIC is not None else None)
+    primary = cluster_am_i_primary()
+    grace = primary and current_mono - _cluster_primary_since < max(15, interval + 10)
+    stale = current_mono - reference > limit and not grace
+    return {
+        "ok": not stale,
+        "stale": stale,
+        "primary": primary,
+        "running": running,
+        "current_cycle_started": CYCLE_STARTED or None,
+        "current_cycle_age_sec": age if running else None,
+        "last_cycle": datetime.fromtimestamp(LAST_CYCLE).strftime(TS_FMT) if LAST_CYCLE else None,
+        "last_cycle_age_sec": last_age,
+        "age_sec": age,
+        "limit_sec": limit,
+        "starting_grace": grace,
+        "last_error": LAST_CYCLE_ERROR,
+        "cycles_total": CYCLES_TOTAL,
+    }
 
 
 def prune_events():
@@ -3197,9 +3379,11 @@ def monitor_loop():
         except Exception as e:  # noqa: BLE001
             print("monitor error:", e)
         try:
-            time.sleep(max(5, int(get_settings()["interval"])))
+            interval = max(5, int(get_settings()["interval"]))
         except Exception:  # noqa: BLE001
-            time.sleep(30)
+            interval = 30
+        MONITOR_WAKE.wait(interval)      # повышение в MASTER будит цикл немедленно
+        MONITOR_WAKE.clear()
 
 
 # ───────────────────────── Веб ─────────────────────────
@@ -3414,25 +3598,28 @@ def index():
 @app.route("/api/switches")
 @auth
 def api_switches():
-    age, limit = cycle_age()
+    monitor = monitor_health()
     return jsonify(switches=switch_list(), server_time=now(),
-                   stale=(age is not None and age > limit))
+                   stale=monitor["primary"] and monitor["stale"], monitor=monitor)
 
 
 @app.route("/healthz")
 def healthz():
-    """Без авторизации — для внешнего мониторинга самого монитора (200 = цикл проверок идёт)."""
-    age, limit = cycle_age()
-    ok = age is not None and age <= limit
-    return jsonify(ok=ok, last_cycle_ago=age), (200 if ok else 503)
+    """Без авторизации: 503, если текущий опрос завис или успешных циклов давно не было."""
+    monitor = monitor_health()
+    return jsonify(ok=monitor["ok"], last_cycle_ago=monitor["last_cycle_age_sec"],
+                   monitor=monitor), (200 if monitor["ok"] else 503)
 
 
 @app.route("/healthz/ready")
 def healthz_ready():
-    """Проверка keepalived: процесс и локальная БД доступны также на standby."""
+    """Keepalived: БД обязательна всегда, свежий опрос — только на primary."""
     try:
         q("SELECT count(*) FROM sqlite_master", one=True)
-        return jsonify(ok=True, node_id=CLUSTER_NODE_ID, primary=cluster_am_i_primary())
+        primary = cluster_am_i_primary()
+        monitor = monitor_health()
+        ok = not primary or monitor["ok"]
+        return jsonify(ok=ok, node_id=CLUSTER_NODE_ID, primary=primary, monitor=monitor), (200 if ok else 503)
     except Exception as e:  # noqa: BLE001
         return jsonify(ok=False, err=str(e)), 503
 
@@ -3859,7 +4046,20 @@ def api_traps():
 @cluster_auth
 def api_cluster_peer():
     """Межузловой heartbeat по HTTP; не зависит от доступности какой-либо другой БД."""
-    return jsonify(ok=True, **_cluster_local_info())
+    info = _cluster_local_info()
+    return jsonify(ok=info["db_ready"], **info), (200 if info["db_ready"] else 503)
+
+
+@app.route("/api/cluster/replicate", methods=["POST"])
+@cluster_auth
+def api_cluster_replicate():
+    """Принудительная синхронизация по запросу primary перед плановым switchover."""
+    if cluster_am_i_primary():
+        return jsonify(ok=False, err="принудительно забирать снимок может только standby"), 409
+    if not _cluster_poll_peers(force=True):
+        return jsonify(ok=False, err=_cluster_replication["last_error"] or "primary недоступен",
+                       replication=cluster_replication_status()), 503
+    return jsonify(ok=True, node_id=CLUSTER_NODE_ID, replication=cluster_replication_status())
 
 
 @app.route("/api/cluster/snapshot")
@@ -3937,27 +4137,50 @@ def api_cluster():
         primary=primary_node,
         nodes=nodes,
         replication_interval=CLUSTER_REPLICATION_INTERVAL,
+        replication_stale_after=CLUSTER_REPLICATION_STALE_AFTER,
         replication=cluster_replication_status(),
+        switchover_in_progress=_cluster_switchover_in_progress,
     )
 
 
 @app.route("/api/cluster/switchover", methods=["POST"])
 @auth
 def api_cluster_switchover():
-    """Плановое переключение приложения и VIP одним действием через keepalived."""
+    """Проверяет standby, принудительно реплицирует БД и только затем освобождает VIP."""
+    global _cluster_switchover_in_progress
     if not CLUSTER_ENABLED:
         return jsonify(ok=False, err="кластер не включён"), 400
-    if not cluster_release_primary():
-        return jsonify(ok=False, err="этот узел не primary — переключать нечего"), 400
+    if not cluster_am_i_primary():
+        return jsonify(ok=False, err="этот узел не primary — переключать нечего"), 409
+    if not _cluster_switchover_lock.acquire(blocking=False):
+        return jsonify(ok=False, err="другое переключение уже выполняется"), 409
     try:
-        notify(f"🔄 Плановое переключение primary и VIP: узел {CLUSTER_NODE_ID} уходит в FAULT")
-    except Exception:  # noqa: BLE001
-        pass
-    return jsonify(
-        ok=True,
-        message=f"Запрошено переключение узла {CLUSTER_NODE_ID}. VIP и роль primary переедут на резервный узел.",
-        released_at=now(),
-    )
+        target_peer, target = cluster_switchover_target()
+        _cluster_switchover_in_progress = True   # новые HTTP-изменения временно блокируются
+        try:
+            synced = cluster_force_peer_sync(target_peer)
+            if not cluster_release_primary():
+                raise RuntimeError("роль primary изменилась до освобождения — операция отменена")
+        finally:
+            _cluster_switchover_in_progress = False
+        target_id = target["node_id"]
+        try:
+            notify(f"🔄 Плановое переключение primary и VIP: {CLUSTER_NODE_ID} → {target_id}; "
+                   "перед переключением получен свежий снимок БД")
+        except Exception:  # noqa: BLE001
+            pass
+        return jsonify(
+            ok=True,
+            message=f"Standby {target_id} синхронизирован. Узел {CLUSTER_NODE_ID} освобождает VIP и роль primary.",
+            target_node=target_id,
+            replication=synced.get("replication", {}),
+            released_at=now(),
+        )
+    except Exception as e:  # noqa: BLE001
+        return jsonify(ok=False, err=f"переключение отменено: {e}"), 409
+    finally:
+        _cluster_switchover_in_progress = False
+        _cluster_switchover_lock.release()
 
 
 # ───────────────────────── Git-обновление ─────────────────────────
@@ -4078,7 +4301,9 @@ def settings():
                            cluster_nodes=cluster_status(), cluster_am_primary=cluster_am_i_primary(),
                            cluster_node_id=CLUSTER_NODE_ID, cluster_enabled=CLUSTER_ENABLED,
                            cluster_replication=cluster_replication_status(),
-                           cluster_replication_interval=CLUSTER_REPLICATION_INTERVAL)
+                           cluster_replication_interval=CLUSTER_REPLICATION_INTERVAL,
+                           cluster_replication_stale_after=CLUSTER_REPLICATION_STALE_AFTER,
+                           monitor=monitor_health())
 
 
 @app.route("/settings/chats", methods=["POST"])
@@ -4682,6 +4907,14 @@ render();stamp();
 <label class="chk"><input type="checkbox" name="mac_history" {% if s.mac_history == '1' %}checked{% endif %}> Помнить, какие клиенты были на портах (история MAC)</label>
 <label>Читать таблицу MAC со свичей каждые, сек (не меньше 30)</label><input type="number" name="mac_refresh" value="{{ s.mac_refresh }}">
 <small>Отключённый клиент остаётся в истории порта 90 дней — видно, кто и когда пропал. Порты с большим числом MAC (аплинки) не запоминаются.</small>
+<hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
+<p style="margin:0"><b>Контроль опроса:</b>
+{% if not monitor.primary and cluster_enabled %}<span class="pill unknown">пауза на standby</span>
+{% elif monitor.stale %}<span class="pill down">завис</span>
+{% elif monitor.running %}<span class="pill up">выполняется</span>
+{% else %}<span class="pill up">работает</span>{% endif %}</p>
+<small>Порог: {{ monitor.limit_sec }} с{% if monitor.last_cycle %} · последний успешный цикл: {{ monitor.last_cycle }}{% endif %}{% if monitor.running %} · текущий: {{ monitor.current_cycle_age_sec }} с{% endif %}. На primary зависший опрос делает readiness-check неуспешным для keepalived.</small>
+{% if monitor.last_error %}<p class="dn"><b>Последняя ошибка цикла:</b> {{ monitor.last_error }}</p>{% endif %}
 </div></div>
 
 <div class="card" style="margin-top:16px"><h3 class="h">{{ icon('activity') }}Новые устройства и петли</h3>
@@ -4763,7 +4996,7 @@ render();stamp();
 </form>
 <script>
 document.getElementById('switchover-btn').onclick=function(){
- if(!confirm('Переключить primary и VIP на резервный узел?\\n\\nЭтот узел временно перейдёт в FAULT. После восстановления автоматического возврата не будет (nopreempt).\\n\\nПродолжить?'))return;
+ if(!confirm('Переключить primary и VIP на резервный узел?\\n\\nСначала будет проверен живой VRRP BACKUP и принудительно отправлен свежий снимок БД. При ошибке переключение отменяется.\\nЭтот узел временно перейдёт в FAULT. Автоматического возврата не будет (nopreempt).\\n\\nПродолжить?'))return;
  var btn=this;btn.disabled=true;btn.textContent='переключаю…';
  fetch('{{ url_for("api_cluster_switchover") }}',{method:'POST',credentials:'same-origin'})
   .then(function(r){return r.json();})
@@ -4780,24 +5013,31 @@ document.getElementById('switchover-btn').onclick=function(){
 <li>На первом сервере: <code>sudo bash install.sh master</code>; на резервном: <code>sudo bash install.sh slave IP_МАСТЕРА</code></li>
 <li>На обоих узлах должны совпадать <code>CLUSTER_SECRET</code>, логин и пароль веб-интерфейса</li>
 <li>Откройте между узлами TCP-порт приложения и VRRP (IP protocol 112), для доступа и traps используйте VIP</li>
-<li>Репликация — каждые {{ cluster_replication_interval }} сек; допустимая потеря последних изменений ограничена интервалом репликации и временем отказа</li>
+<li>Репликация — каждые {{ cluster_replication_interval }} сек; копия считается устаревшей после {{ cluster_replication_stale_after }} сек</li>
+<li>Плановый switchover отменяется без живого BACKUP, читаемой БД и свежей реплики; непосредственно перед ним выполняется принудительная синхронизация</li>
+<li>Аварийный failover возможен с последней доступной репликой; зависший опрос primary также уводит его в FAULT через readiness-check</li>
 </ul>
 </div></div>
+{% if cluster_enabled %}{% if cluster_am_primary %}<p><b>Репликация:</b> <span class="pill up">этот узел отдаёт снимки</span></p>
+{% elif cluster_replication.healthy %}<p><b>Репликация:</b> <span class="pill up">свежая</span> возраст {{ cluster_replication.age_sec }} с из {{ cluster_replication.max_age_sec }} с</p>
+{% else %}<p><b>Репликация:</b> <span class="pill down">устарела или отсутствует</span> плановый switchover на этот узел заблокирован</p>{% endif %}{% endif %}
 {% if cluster_replication.last_success %}<p><b>Последняя реплика:</b> {{ cluster_replication.last_success }}; {{ cluster_replication.bytes }} байт; применено снимков: {{ cluster_replication.snapshots }}</p>{% endif %}
 {% if cluster_replication.last_error %}<p class="dn"><b>Ошибка репликации:</b> {{ cluster_replication.last_error }}</p>{% endif %}
 {% if cluster_enabled and cluster_nodes %}
-<div class="scroll" style="margin-top:12px"><table><thead><tr><th>Узел</th><th>Хост</th><th>IP</th><th>Роль</th><th>Последний ответ</th><th>Возраст</th><th>Запущен</th></tr></thead><tbody>
+<div class="scroll" style="margin-top:12px"><table><thead><tr><th>Узел</th><th>Хост</th><th>IP</th><th>Роль</th><th>БД</th><th>Реплика</th><th>Последний ответ</th><th>Возраст</th><th>Запущен</th></tr></thead><tbody>
 {% for n in cluster_nodes %}
 <tr{% if n.is_me %} style="font-weight:600"{% endif %}>
 <td><code>{{ n.node_id }}</code>{% if n.is_me %} <small class="muted">(этот)</small>{% endif %}</td>
 <td>{{ n.hostname }}</td>
 <td class="mono">{{ n.ip }}</td>
-<td>{% if n.is_primary and n.alive %}<span class="pill up">PRIMARY</span>{% elif n.alive %}<span class="pill unknown">standby</span>{% else %}<span class="pill down">недоступен</span>{% endif %}</td>
+<td>{% if n.is_primary and n.alive %}<span class="pill up">PRIMARY</span>{% elif n.alive and n.vrrp_role == 'BACKUP' %}<span class="pill unknown">standby</span>{% elif n.alive %}<span class="pill down">{{ n.vrrp_role }}</span>{% else %}<span class="pill down">недоступен</span>{% endif %}</td>
+<td>{% if n.db_ready %}<span class="pill up">готова</span>{% else %}<span class="pill down">ошибка</span>{% endif %}</td>
+<td>{% if n.is_primary %}<span class="muted">—</span>{% elif n.replication.healthy %}<span class="pill up">свежая</span>{% else %}<span class="pill down">устарела</span>{% endif %}</td>
 <td class="mono">{{ n.last_heartbeat or '—' }}</td>
 <td class="mono">{% if n.age_sec >= 0 %}{{ n.age_sec }} с{% else %}—{% endif %}</td>
 <td class="mono">{{ n.started_at or '—' }}</td>
 </tr>
-{% if n.error %}<tr><td colspan="7" class="dn">{{ n.error }}</td></tr>{% endif %}
+{% if n.error %}<tr><td colspan="9" class="dn">{{ n.error }}</td></tr>{% endif %}
 {% endfor %}</tbody></table></div>
 <small>Роль primary определяется только keepalived, а не записью в БД. При недоступности primary standby сохраняет последнюю локальную реплику и может принять VIP.</small>
 {% elif not cluster_enabled %}
