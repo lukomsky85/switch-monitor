@@ -377,7 +377,7 @@ setup_ssh_slave() {
     if ! ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o BatchMode=yes root@"${master}" true 2>/dev/null; then
         echo "⚠ SSH на ${master} требует настройки ключей."
         echo "   Генерирую SSH-ключ на этом узле..."
-        [[ -f /root/.ssh/id_ed25519 ]] || ssh-keygen -t ed255255 -f /root/.ssh/id_ed25519 -N "" -q
+        [[ -f /root/.ssh/id_ed25519 ]] || ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519 -N "" -q
         PUBKEY=$(cat /root/.ssh/id_ed25519.pub 2>/dev/null)
         echo ""
         echo "   ═══════════════════════════════════════════════"
