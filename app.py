@@ -136,6 +136,12 @@ CLUSTER_REPLICATION_STALE_AFTER = max(30, int(os.environ.get(
 CLUSTER_MAX_SNAPSHOT_BYTES = int(os.environ.get("CLUSTER_MAX_SNAPSHOT_BYTES", str(2 * 1024 ** 3)))
 CLUSTER_TLS_VERIFY = os.environ.get("CLUSTER_TLS_VERIFY", "1").strip() != "0"
 MONITOR_STALE_AFTER = max(0, int(os.environ.get("MONITOR_STALE_AFTER", "0")))
+DB_MAINTENANCE_INTERVAL = max(3600, int(os.environ.get("DB_MAINTENANCE_INTERVAL", "86400")))
+_db_maintenance_lock = threading.Lock()
+_db_maintenance_state = {
+    "last_attempt": "", "last_success": "", "last_vacuum": "",
+    "last_error": "", "last_duration_sec": 0.0,
+}
 _cluster_role_cache = {"role": "UNKNOWN", "ts": 0.0}
 _cluster_primary_since = time.monotonic()
 _cluster_peer_cache = {}
@@ -182,8 +188,8 @@ def csrf_guard():
 @app.before_request
 def standby_write_guard():
     """Изменения принимает только primary, иначе локальные БД узлов разойдутся."""
-    if request.path == "/api/cluster/replicate" and request.method == "POST":
-        return None                          # внутренний Bearer endpoint; сам применяет снимок только на standby
+    if request.path in ("/api/cluster/replicate", "/api/cluster/update/apply") and request.method == "POST":
+        return None                          # внутренние Bearer endpoints; изменения кода/реплики контролирует primary
     if request.method not in ("GET", "HEAD", "OPTIONS") and _cluster_switchover_in_progress:
         msg = "Выполняется контролируемый switchover; изменения временно приостановлены."
         if request.path.startswith("/api/"):
@@ -403,6 +409,7 @@ def _cluster_local_info():
         "vrrp_role": _cluster_role(),
         "version": _CLUSTER_VERSION,
         "started_at": _CLUSTER_STARTED,
+        "git_commit": git_current_commit(),
         "db_ready": db_ready,
         "db_error": db_error,
         "replication": cluster_replication_status(),
@@ -421,12 +428,13 @@ def _cluster_get(peer, path, stream=False, timeout=None):
     )
 
 
-def _cluster_post(peer, path, timeout=None):
+def _cluster_post(peer, path, timeout=None, payload=None):
     if not CLUSTER_SECRET:
         raise RuntimeError("CLUSTER_SECRET не задан")
     return requests.post(
         peer.rstrip("/") + path,
         headers={"Authorization": "Bearer " + CLUSTER_SECRET},
+        json=payload,
         timeout=timeout or (3, CLUSTER_REPLICATION_TIMEOUT * 2 + 15),
         verify=CLUSTER_TLS_VERIFY,
     )
@@ -574,6 +582,7 @@ def cluster_status():
             "is_me": False,
             "version": cached.get("version", ""),
             "started_at": cached.get("started_at", ""),
+            "git_commit": cached.get("git_commit", ""),
             "db_ready": cached.get("db_ready", False),
             "db_error": cached.get("db_error", ""),
             "replication": cached.get("replication", {}),
@@ -814,6 +823,8 @@ def backup_loop():
 
 # ───────────────────────── Обновление через Git ─────────────────────────
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+UPDATE_STATE_FILE = os.environ.get(
+    "UPDATE_STATE_FILE", os.path.join(os.path.dirname(DB_PATH), "update-state.json"))
 
 
 def _git_run(args, timeout=30):
@@ -832,6 +843,42 @@ def git_is_repo():
     return rc == 0
 
 
+def git_current_commit():
+    rc, commit, _ = _git_run(["rev-parse", "HEAD"], timeout=5)
+    return commit if rc == 0 and re.fullmatch(r"[0-9a-f]{40}", commit) else ""
+
+
+def git_rollback_info():
+    """Локальная точка отката хранится вне Git и вне БД снимков."""
+    try:
+        with open(UPDATE_STATE_FILE, encoding="utf-8") as f:
+            state = json.load(f)
+        previous = state.get("previous", "")
+        if not re.fullmatch(r"[0-9a-f]{40}", previous):
+            raise ValueError
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return {"available": False}
+    current = git_current_commit()
+    rc, _, _ = _git_run(["cat-file", "-e", previous + "^{commit}"], timeout=5)
+    return {
+        "available": rc == 0 and bool(current) and current != previous,
+        "previous": previous, "previous_short": previous[:8],
+        "applied": state.get("applied", ""), "kind": state.get("kind", "update"),
+    }
+
+
+def _git_save_rollback(previous, current, kind):
+    state = {"previous": previous, "current": current, "kind": kind, "applied": now()}
+    fd, tmp = tempfile.mkstemp(prefix=".update-state-", dir=os.path.dirname(UPDATE_STATE_FILE))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, UPDATE_STATE_FILE)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def git_status_info():
     """Информация о репозитории для отображения в UI."""
     if not git_is_repo():
@@ -846,6 +893,7 @@ def git_status_info():
     rc, dirty, _ = _git_run(["status", "--porcelain"])
     info["dirty"] = bool(dirty)
     info["dirty_files"] = dirty.split("\n")[:10] if dirty else []
+    info["rollback"] = git_rollback_info()
     return info
 
 
@@ -872,59 +920,122 @@ def git_check_update():
     commits = [l for l in log.split("\n") if l.strip()][:20]
     return {
         "available": True,
-        "local": local[:8], "remote": remote[:8],
+        "local": local[:8], "remote": remote[:8], "remote_full": remote,
         "branch": branch,
         "commits_behind": len(commits),
         "commits": commits,
     }
 
 
-def git_apply_update():
-    """Применяет обновление: git pull, pip install (если requirements изменился),
-    затем процесс завершается для перезапуска через systemd.
-    Возвращает (ok, message)."""
+def git_apply_update(target_commit=None, rollback=False):
+    """Атомарно переходит на указанный коммит; перед этим обязательно копирует БД."""
     if not git_is_repo():
         return False, "не git-репозиторий"
-    # Проверка локальных изменений
     rc, status, _ = _git_run(["status", "--porcelain"])
     if status:
-        files = status[:200]
-        return False, f"локальные изменения — закоммитьте или сбросьте:\n{files}"
+        return False, f"локальные изменения — закоммитьте или сбросьте:\n{status[:200]}"
     rc, branch, _ = _git_run(["rev-parse", "--abbrev-ref", "HEAD"])
     if rc != 0 or branch in ("HEAD", "?"):
         return False, "detached HEAD — обновление невозможно"
-    # До изменения кода сохраняем согласованную копию БД. Без неё обновление запрещено.
-    try:
-        backup = create_backup("manual", "pre-update")
-    except Exception as e:  # noqa: BLE001
-        return False, f"резервная копия перед обновлением не создана: {e}"
-    # Pull (fast-forward only — не делаем merge)
-    rc, out, err = _git_run(["pull", "--ff-only", "origin", branch], timeout=120)
+    current = git_current_commit()
+    if not current:
+        return False, "не удалось определить текущий коммит"
+    if not rollback:
+        rc, _, err = _git_run(["fetch", "origin", branch, "--quiet"], timeout=60)
+        if rc != 0:
+            return False, f"git fetch не удался: {err[:200]}"
+    if target_commit is None:
+        rc, target_commit, _ = _git_run(["rev-parse", f"origin/{branch}"])
+        if rc != 0:
+            return False, "не удалось определить remote-коммит"
+    if not re.fullmatch(r"[0-9a-f]{40}", target_commit or ""):
+        return False, "некорректный целевой коммит"
+    rc, _, err = _git_run(["cat-file", "-e", target_commit + "^{commit}"])
     if rc != 0:
-        return False, f"git pull не удался: {err[:200]}"
-    # Проверяем, изменился ли requirements.txt
-    rc, diff, _ = _git_run(["diff", "HEAD~1", "HEAD", "--name-only"])
-    deps_changed = "requirements.txt" in (diff or "").split("\n")
+        return False, f"целевой коммит недоступен: {err[:120]}"
+    if current == target_commit:
+        return True, f"узел уже на коммите {current[:8]}"
+    try:
+        backup = create_backup("manual", "pre-rollback" if rollback else "pre-update")
+    except Exception as e:  # noqa: BLE001
+        return False, f"резервная копия перед изменением кода не создана: {e}"
+    command = ["reset", "--hard", target_commit] if rollback else ["merge", "--ff-only", target_commit]
+    rc, out, err = _git_run(command, timeout=120)
+    if rc != 0:
+        return False, f"изменение кода не удалось: {err[:200]}"
+    rc, diff, _ = _git_run(["diff", current, target_commit, "--name-only"])
     deps_msg = ""
-    if deps_changed:
+    if "requirements.txt" in (diff or "").split("\n"):
         try:
             cp = subprocess.run([f"{APP_DIR}/venv/bin/pip", "install", "-r",
                                  f"{APP_DIR}/requirements.txt"],
-                                capture_output=True, text=True, timeout=120)
-            deps_msg = " (зависимости обновлены)" if cp.returncode == 0 else " (ПРЕДУПРЕЖДЕНИЕ: pip install не удался)"
+                                capture_output=True, text=True, timeout=300)
+            if cp.returncode != 0:
+                _git_run(["reset", "--hard", current], timeout=30)
+                return False, "pip install не удался; код возвращён к прежнему коммиту: " + cp.stderr[-300:]
+            deps_msg = " (зависимости обновлены)"
         except Exception as e:  # noqa: BLE001
-            deps_msg = f" (pip install ошибка: {e})"
-    # Записываем событие в журнал
+            _git_run(["reset", "--hard", current], timeout=30)
+            return False, f"pip install ошибка: {e}; код возвращён к прежнему коммиту"
+    _git_save_rollback(current, target_commit, "rollback" if rollback else "update")
+    action = "откат" if rollback else "обновление"
     try:
-        notify(f"🔄 Git-обновление применено{deps_msg}: {out[:80]}")
+        notify(f"🔄 Git-{action} применён{deps_msg}: {current[:8]} → {target_commit[:8]}")
     except Exception:  # noqa: BLE001
         pass
-    return True, (f"обновление применено{deps_msg}. Перезапуск через 2 сек. "
-                  f"Копия БД: {backup['id']}")
+    return True, (f"{action} применён: {current[:8]} → {target_commit[:8]}{deps_msg}. "
+                  f"Перезапуск через 2 сек. Копия БД: {backup['id']}")
+
+
+def _cluster_wait_commit(peer, target, timeout=120, previous_started=""):
+    """Ждёт новый worker: commit виден и до перезапуска, поэтому проверяем также started_at."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            r = _cluster_get(peer, "/api/cluster/peer", timeout=(3, 5))
+            info = r.json()
+            restarted = bool(info.get("started_at")) and info.get("started_at") != previous_started
+            if (r.status_code == 200 and info.get("db_ready") and restarted
+                    and info.get("git_commit") == target):
+                return True
+        except Exception:  # noqa: BLE001 — во время перезапуска сосед временно недоступен
+            pass
+        time.sleep(2)
+    return False
+
+
+def git_apply_update_cluster(target_commit, rollback=False):
+    """Сначала все standby, затем primary; везде фиксируется один и тот же коммит."""
+    if not CLUSTER_ENABLED:
+        return git_apply_update(target_commit, rollback=rollback)
+    if not cluster_am_i_primary():
+        return False, "общее обновление запускается только на primary"
+    if not CLUSTER_PEERS:
+        return False, "кластер включён, но не настроены соседние узлы"
+    for peer in CLUSTER_PEERS:
+        try:
+            r = _cluster_get(peer, "/api/cluster/peer", timeout=(3, 5))
+            info = r.json()
+            node = info.get("node_id") or peer
+            if r.status_code != 200 or not info.get("db_ready"):
+                return False, f"{node} не готов; primary не изменён"
+            if info.get("is_primary"):
+                return False, f"{node} тоже PRIMARY (split-brain); обновление отменено"
+            r = _cluster_post(peer, "/api/cluster/update/apply",
+                              payload={"commit": target_commit, "rollback": rollback})
+            result = r.json()
+            if r.status_code != 200 or not result.get("ok"):
+                return False, f"{node}: {result.get('err', 'ошибка обновления')}; primary не изменён"
+            if not _cluster_wait_commit(peer, target_commit, previous_started=info.get("started_at", "")):
+                return False, f"{node} не перезапустился на коммит {target_commit[:8]}; primary не изменён"
+        except Exception as e:  # noqa: BLE001
+            return False, f"обновление соседа {peer} не удалось: {e}; primary не изменён"
+    ok, msg = git_apply_update(target_commit, rollback=rollback)
+    return ok, "Все standby обновлены и проверены. Primary: " + msg
 
 
 def _trigger_restart(delay=2):
-    """Отправляет SIGTERM себе через delay секунд — systemd Restart=always поднимет процесс."""
+    """SIGTERM текущему процессу: Gunicorn заменит worker, а systemd перезапустит python app.py."""
     def _kill():
         time.sleep(delay)
         try:
@@ -944,7 +1055,7 @@ def update_loop():
                 info = git_check_update()
                 if info.get("available"):
                     print(f"update: найдено {info['commits_behind']} новых коммитов, применяю...")
-                    ok, msg = git_apply_update()
+                    ok, msg = git_apply_update_cluster(info["remote_full"])
                     if ok:
                         _trigger_restart(2)
                         return   # поток завершается — процесс скоро перезапустится
@@ -3354,6 +3465,97 @@ def prune_events():
     q("DELETE FROM clients WHERE updated<?", ((datetime.now() - timedelta(days=90)).strftime(TS_FMT),))
 
 
+def _file_size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def db_stats():
+    """Размер файла/WAL и свободные страницы без тяжёлой проверки целостности."""
+    stats = {
+        "ok": True, "error": "", "path": DB_PATH,
+        "db_bytes": _file_size(DB_PATH), "wal_bytes": _file_size(DB_PATH + "-wal"),
+        "page_count": 0, "freelist_count": 0, "page_size": 0, "free_bytes": 0,
+        "busy": _db_maintenance_lock.locked(),
+    }
+    c = None
+    try:
+        c = sqlite3.connect(DB_PATH, timeout=10)
+        stats["page_count"] = int(c.execute("PRAGMA page_count").fetchone()[0])
+        stats["freelist_count"] = int(c.execute("PRAGMA freelist_count").fetchone()[0])
+        stats["page_size"] = int(c.execute("PRAGMA page_size").fetchone()[0])
+        stats["free_bytes"] = stats["freelist_count"] * stats["page_size"]
+    except Exception as e:  # noqa: BLE001 — карточка настроек должна показать ошибку, а не упасть
+        stats.update(ok=False, error=str(e))
+    finally:
+        if c is not None:
+            c.close()
+    stats["total_bytes"] = stats["db_bytes"] + stats["wal_bytes"]
+    for key in ("db_bytes", "wal_bytes", "total_bytes", "free_bytes"):
+        stats[key.replace("_bytes", "_human")] = _format_bytes(stats[key])
+    stats.update(_db_maintenance_state)
+    return stats
+
+
+def db_maintenance(vacuum=False):
+    """Проверка, очистка, optimize и checkpoint; VACUUM только вручную после копии."""
+    if CLUSTER_ENABLED and not cluster_am_i_primary():
+        raise RuntimeError("обслуживание БД доступно только на primary")
+    if not _db_maintenance_lock.acquire(blocking=False):
+        raise RuntimeError("обслуживание БД уже выполняется")
+    started = time.monotonic()
+    _db_maintenance_state.update(last_attempt=now(), last_error="")
+    c = None
+    backup = None
+    try:
+        before = db_stats()
+        if not before["ok"]:
+            raise RuntimeError("не удалось прочитать состояние БД: " + before["error"])
+        if vacuum:
+            # До VACUUM обязателен независимый согласованный снимок.
+            backup = create_backup("manual", "pre-vacuum")
+        c = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
+        c.execute("PRAGMA busy_timeout=30000")
+        errors = [r[0] for r in c.execute("PRAGMA integrity_check")]
+        if errors != ["ok"]:
+            raise ValueError("integrity_check: " + "; ".join(errors[:3]))
+        prune_events()
+        c.execute("PRAGMA optimize").fetchall()
+        if vacuum:
+            c.execute("VACUUM")
+            errors = [r[0] for r in c.execute("PRAGMA integrity_check")]
+            if errors != ["ok"]:
+                raise ValueError("integrity_check после VACUUM: " + "; ".join(errors[:3]))
+        checkpoint = c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if checkpoint and checkpoint[0]:
+            raise sqlite3.OperationalError("WAL checkpoint отложен: база занята другой транзакцией")
+        after = db_stats()
+        reclaimed = before["total_bytes"] - after["total_bytes"]
+        result = {
+            "vacuum": bool(vacuum), "before": before, "after": after,
+            "reclaimed_bytes": reclaimed,
+            "reclaimed_human": ("−" if reclaimed < 0 else "") + _format_bytes(abs(reclaimed)),
+            "duration_sec": round(time.monotonic() - started, 2),
+            "backup": backup,
+        }
+        _db_maintenance_state.update(
+            last_success=now(), last_error="",
+            last_duration_sec=result["duration_sec"],
+            last_vacuum=now() if vacuum else _db_maintenance_state["last_vacuum"])
+        print(f"db maintenance: {'VACUUM' if vacuum else 'optimize'} завершён за "
+              f"{result['duration_sec']} с; изменение размера {result['reclaimed_human']}")
+        return result
+    except Exception as e:  # noqa: BLE001
+        _db_maintenance_state["last_error"] = f"{now()} — {e}"
+        raise
+    finally:
+        if c is not None:
+            c.close()
+        _db_maintenance_lock.release()
+
+
 def cycle_age():
     """(секунд с последнего цикла | None, порог «монитор завис»)."""
     try:
@@ -3366,6 +3568,7 @@ def cycle_age():
 
 def monitor_loop():
     last_prune = 0
+    last_maintenance = 0.0
     while True:
         try:
             if cluster_am_i_primary():
@@ -3376,6 +3579,13 @@ def monitor_loop():
                     except Exception as e:  # noqa: BLE001
                         print("prune error:", e)
                     last_prune = time.time()
+                if not last_maintenance or time.monotonic() - last_maintenance >= DB_MAINTENANCE_INTERVAL:
+                    try:
+                        # Автоматически только лёгкое обслуживание, никогда не VACUUM.
+                        db_maintenance(vacuum=False)
+                    except Exception as e:  # noqa: BLE001
+                        print("db maintenance error:", e)
+                    last_maintenance = time.monotonic()
         except Exception as e:  # noqa: BLE001
             print("monitor error:", e)
         try:
@@ -4062,6 +4272,20 @@ def api_cluster_replicate():
     return jsonify(ok=True, node_id=CLUSTER_NODE_ID, replication=cluster_replication_status())
 
 
+@app.route("/api/cluster/update/apply", methods=["POST"])
+@cluster_auth
+def api_cluster_update_apply():
+    """Обновление/откат соседа до коммита, выбранного primary; без рекурсивного fan-out."""
+    data = request.get_json(silent=True) or {}
+    target = data.get("commit", "")
+    ok, msg = git_apply_update(target, rollback=bool(data.get("rollback")))
+    if not ok:
+        return jsonify(ok=False, err=msg), 400
+    _trigger_restart(2)
+    return jsonify(ok=True, message=msg, node_id=CLUSTER_NODE_ID,
+                   commit=target, restarting=True)
+
+
 @app.route("/api/cluster/snapshot")
 @cluster_auth
 def api_cluster_snapshot():
@@ -4183,6 +4407,30 @@ def api_cluster_switchover():
         _cluster_switchover_lock.release()
 
 
+# ───────────────────────── Обслуживание SQLite ─────────────────────────
+@app.route("/api/db/maintenance", methods=["POST"])
+@auth
+def api_db_maintenance():
+    if not cluster_am_i_primary():
+        return jsonify(ok=False, err="обслуживание БД доступно только на primary"), 409
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = request.form
+    vacuum = str(data.get("vacuum", "0")).lower() in ("1", "true", "yes")
+    try:
+        result = db_maintenance(vacuum=vacuum)
+        action = "VACUUM" if vacuum else "Оптимизация"
+        return jsonify(
+            ok=True, maintenance=result,
+            message=f"{action} завершена за {result['duration_sec']} с. "
+                    f"Размер до: {result['before']['total_human']}; "
+                    f"после: {result['after']['total_human']}.")
+    except RuntimeError as e:
+        return jsonify(ok=False, err=str(e)), 409
+    except Exception as e:  # noqa: BLE001
+        return jsonify(ok=False, err=f"обслуживание БД не выполнено: {e}"), 500
+
+
 # ───────────────────────── Git-обновление ─────────────────────────
 @app.route("/api/update")
 @auth
@@ -4196,14 +4444,32 @@ def api_update():
 @app.route("/api/update/apply", methods=["POST"])
 @auth
 def api_update_apply():
-    """Применяет git-обновление и перезапускает сервис."""
+    """Обновляет все standby и primary до одного remote-коммита."""
     if not cluster_am_i_primary():
         return jsonify(ok=False, err="обновление доступно только на primary-узле"), 400
-    ok, msg = git_apply_update()
+    info = git_check_update()
+    if not info.get("available"):
+        return jsonify(ok=False, err=info.get("err") or "новых коммитов нет"), 400
+    ok, msg = git_apply_update_cluster(info["remote_full"])
     if ok:
-        # Запланировать перезапуск через 2 сек (после отправки HTTP-ответа)
         _trigger_restart(2)
-        return jsonify(ok=True, message=msg, restarting=True)
+        return jsonify(ok=True, message=msg, restarting=True, cluster=CLUSTER_ENABLED)
+    return jsonify(ok=False, err=msg), 400
+
+
+@app.route("/api/update/rollback", methods=["POST"])
+@auth
+def api_update_rollback():
+    """Откат всех узлов на локально сохранённый предыдущий коммит."""
+    if not cluster_am_i_primary():
+        return jsonify(ok=False, err="откат доступен только на primary-узле"), 400
+    rollback = git_rollback_info()
+    if not rollback.get("available"):
+        return jsonify(ok=False, err="точка отката отсутствует или совпадает с текущим коммитом"), 400
+    ok, msg = git_apply_update_cluster(rollback["previous"], rollback=True)
+    if ok:
+        _trigger_restart(2)
+        return jsonify(ok=True, message=msg, restarting=True, cluster=CLUSTER_ENABLED)
     return jsonify(ok=False, err=msg), 400
 
 
@@ -4303,7 +4569,8 @@ def settings():
                            cluster_replication=cluster_replication_status(),
                            cluster_replication_interval=CLUSTER_REPLICATION_INTERVAL,
                            cluster_replication_stale_after=CLUSTER_REPLICATION_STALE_AFTER,
-                           monitor=monitor_health())
+                           monitor=monitor_health(), db=db_stats(),
+                           db_maintenance_interval=DB_MAINTENANCE_INTERVAL)
 
 
 @app.route("/settings/chats", methods=["POST"])
@@ -4719,6 +4986,7 @@ tr.up .dev{color:var(--ok)}tr.down .dev{color:var(--bad)}
 h3.h{display:flex;align-items:center;gap:8px}h3.h .ic{width:18px;height:18px;color:var(--primary)}
 details.card>summary{display:flex;align-items:center;gap:8px}
 .toolbar2{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:6px 0 12px}.toolbar2 input{max-width:340px}
+.db-maintenance-btn{min-height:44px}
 td.cl{white-space:normal;min-width:260px}.cli{padding:2px 0;line-height:1.35}.cli.off{opacity:.72}.cli .mv{color:var(--warn)}
 details.wasd{margin-top:4px}details.wasd summary{cursor:pointer;color:var(--muted);font-size:12.5px}.cli b{margin:0 4px}
 .hid{display:none}.upl{margin-top:10px}.upl .btn{font-size:13px}.diagc{margin:0 0 12px}.diagc td{white-space:normal;vertical-align:top}.dg-ok{color:var(--ok)}.dg-er{color:var(--bad)}
@@ -5049,7 +5317,7 @@ document.getElementById('switchover-btn').onclick=function(){
 <div class="grid2"><div>
 <label class="chk"><input type="checkbox" name="auto_update" {% if s.auto_update == '1' %}checked{% endif %}> Автоматически проверять и применять обновления</label>
 <label>Интервал проверки, часов (не меньше 1)</label><input type="number" name="update_check_interval_h" value="{{ s.update_check_interval_h }}" min="1">
-<small>Проверяет только primary-узел. Если найдены новые коммиты — git pull + pip install + перезапуск.</small>
+<small>Primary последовательно обновляет все standby, проверяет их перезапуск и коммит, затем обновляет себя. Перед изменением кода каждый узел создаёт копию БД. После обновления доступен откат всего кластера.</small>
 </div><div id="gitinfo">
 <small class="muted">Загрузка информации о репозитории…</small>
 </div></div></div>
@@ -5076,6 +5344,47 @@ document.getElementById('switchover-btn').onclick=function(){
 {% if mt_err %}<p class="dn" style="margin-bottom:0">Ошибка: {{ mt_err }}</p>{% endif %}</div>
 <p></p><button class="primary">{{ icon('save') }} Сохранить настройки</button>
 </form>
+<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('activity') }}Обслуживание SQLite</h3>
+<div class="grid2"><div>
+{% if db.ok %}
+<p style="margin-top:0"><b>База:</b> {{ db.db_human }} · <b>WAL:</b> {{ db.wal_human }} · <b>вместе:</b> {{ db.total_human }}</p>
+<p><b>Страниц:</b> {{ db.page_count }} · <b>свободных:</b> {{ db.freelist_count }} ({{ db.free_human }})</p>
+{% else %}<p class="dn">Не удалось прочитать состояние БД: {{ db.error }}</p>{% endif %}
+{% if db.last_success %}<p><b>Последнее успешное обслуживание:</b> {{ db.last_success }} ({{ db.last_duration_sec }} с)</p>{% endif %}
+{% if db.last_vacuum %}<p><b>Последний VACUUM:</b> {{ db.last_vacuum }}</p>{% endif %}
+{% if db.last_error %}<p class="dn"><b>Ошибка обслуживания:</b> {{ db.last_error }}</p>{% endif %}
+<p id="db-maintenance-status" class="dn" style="margin-bottom:0"></p>
+</div><div>
+<small>Автоматически на primary раз в {{ db_maintenance_interval // 3600 }} ч: проверка целостности, очистка устаревших событий, <code>PRAGMA optimize</code> и усечение WAL. Автоматический <code>VACUUM</code> не выполняется.</small>
+{% if cluster_am_primary %}
+<div class="toolbar2" style="margin-top:12px">
+<button type="button" class="btn db-maintenance-btn" data-vacuum="0">{{ icon('refresh') }} Оптимизировать сейчас</button>
+<button type="button" class="btn danger db-maintenance-btn" data-vacuum="1">{{ icon('activity') }} Выполнить VACUUM</button>
+</div>
+<small>Перед <code>VACUUM</code> автоматически создаётся ручная копия <code>pre-vacuum</code>. Операция может временно блокировать запись в БД.</small>
+{% else %}<p><small>Standby показывает локальную БД только для чтения. Обслуживание запускается на primary.</small></p>{% endif %}
+</div></div></div>
+<script>
+(function(){
+ var buttons=document.querySelectorAll('.db-maintenance-btn');
+ buttons.forEach(function(btn){btn.onclick=function(){
+  var vacuum=this.getAttribute('data-vacuum')==='1';
+  if(vacuum&&!confirm('Выполнить VACUUM локальной базы?\\n\\nСначала будет создана резервная копия pre-vacuum. Во время операции запись в БД может быть временно заблокирована.'))return;
+  buttons.forEach(function(b){b.disabled=true;});
+  var status=document.getElementById('db-maintenance-status');status.textContent='';
+  this.textContent=vacuum?'выполняю VACUUM…':'оптимизирую…';
+  fetch('{{ url_for("api_db_maintenance") }}',{method:'POST',credentials:'same-origin',
+   headers:{'Content-Type':'application/json'},body:JSON.stringify({vacuum:vacuum})})
+   .then(function(r){return r.json();})
+   .then(function(d){
+    if(d.ok){alert(d.message);location.reload();return;}
+    status.textContent=d.err||'Неизвестная ошибка';alert(status.textContent);
+    buttons.forEach(function(b){b.disabled=false;});btn.textContent=vacuum?'Выполнить VACUUM':'Оптимизировать сейчас';
+   }).catch(function(e){status.textContent='Ошибка запроса: '+e;alert(status.textContent);
+    buttons.forEach(function(b){b.disabled=false;});btn.textContent=vacuum?'Выполнить VACUUM':'Оптимизировать сейчас';});
+ };});
+})();
+</script>
 <div class="grid2" style="margin-top:16px">
 <div class="card"><h3 class="h">{{ icon('bell') }}Проверка Telegram</h3>
 <p class="muted" style="margin-top:0">Сначала сохраните настройки.</p>
@@ -5130,10 +5439,13 @@ document.getElementById('switchover-btn').onclick=function(){
     h+='<p style="margin:8px 0" class="dn">'+esc(d.err)+'</p>';
     h+='<button type="button" class="btn" id="checkupdate">Повторить</button>';
    }
+   if(r.rollback&&r.rollback.available){
+    h+='<p style="margin:10px 0 0"><button type="button" class="btn danger" id="rollbackupdate">Откатить все узлы к '+esc(r.rollback.previous_short)+'</button></p>';
+   }
    box.innerHTML=h;
    var applyBtn=document.getElementById('applyupdate');
    if(applyBtn)applyBtn.onclick=function(){
-    if(!confirm('Применить git-обновление?\\n\\nПеред обновлением будет создана резервная копия БД. Если её создать не удастся, обновление не начнётся.\\nСервис перезапустится через 2 сек. Веб-интерфейс будет недоступен ~5 сек.'))return;
+    if(!confirm('Обновить все узлы кластера?\\n\\nСначала обновятся и перезапустятся standby, затем primary. Каждый узел создаст резервную копию БД. При ошибке standby primary не изменится.'))return;
     applyBtn.disabled=true;applyBtn.textContent='обновляю…';
     fetch('{{ url_for("api_update_apply") }}',{method:'POST',credentials:'same-origin'})
      .then(function(r){return r.json();})
@@ -5142,6 +5454,15 @@ document.getElementById('switchover-btn').onclick=function(){
          setTimeout(function(){location.reload();},10000);}
        else{alert('Ошибка: '+(d.err||'неизвестно'));applyBtn.disabled=false;applyBtn.textContent='Обновить сейчас';}
      }).catch(function(e){alert('Ошибка: '+e);applyBtn.disabled=false;applyBtn.textContent='Обновить сейчас';});
+   };
+   var rollbackBtn=document.getElementById('rollbackupdate');
+   if(rollbackBtn)rollbackBtn.onclick=function(){
+    if(!confirm('Откатить код всех узлов к предыдущему коммиту '+this.textContent.split(' ').pop()+'?\\n\\nКаждый узел создаст резервную копию БД. Сначала откатятся standby, затем primary.'))return;
+    rollbackBtn.disabled=true;rollbackBtn.textContent='откатываю…';
+    fetch('{{ url_for("api_update_rollback") }}',{method:'POST',credentials:'same-origin'})
+     .then(function(r){return r.json();})
+     .then(function(d){alert(d.ok?d.message:'Ошибка: '+(d.err||'неизвестно'));if(d.ok)setTimeout(function(){location.reload();},10000);else{rollbackBtn.disabled=false;rollbackBtn.textContent='Повторить откат';}})
+     .catch(function(e){alert('Ошибка: '+e);rollbackBtn.disabled=false;rollbackBtn.textContent='Повторить откат';});
    };
    var checkBtn=document.getElementById('checkupdate');
    if(checkBtn)checkBtn.onclick=function(){box.innerHTML='<small class="muted">проверяю…</small>';
@@ -5547,24 +5868,38 @@ app.jinja_env.globals.update(icon=icon, event_view=event_view,
                              favicon="data:image/svg+xml," + quote(_FAV))
 
 
+_background_start_lock = threading.Lock()
+_background_started = False
+
+
+def start_background_threads():
+    """Единая инициализация для `python app.py` и Gunicorn post_worker_init."""
+    global _background_started
+    with _background_start_lock:
+        if _background_started:
+            return
+        init_db()
+        _background_started = True
+        am_p = cluster_am_i_primary()
+        print(f"cluster: узел {CLUSTER_NODE_ID} — {'PRIMARY' if am_p else 'STANDBY/READ-ONLY'}; "
+              f"режим={'local-sqlite-http-replica' if CLUSTER_ENABLED else 'single'}")
+        if CLUSTER_ENABLED:
+            if not CLUSTER_PEERS or not CLUSTER_SECRET:
+                print("⚠ Кластер включён, но CLUSTER_PEERS или CLUSTER_SECRET не заданы")
+            threading.Thread(target=cluster_loop, daemon=True).start()
+        threading.Thread(target=monitor_loop, daemon=True).start()
+        threading.Thread(target=clients_loop, daemon=True).start()
+        threading.Thread(target=fdb_loop, daemon=True).start()
+        threading.Thread(target=tg_bot_loop, daemon=True).start()
+        threading.Thread(target=daily_report_loop, daemon=True).start()
+        threading.Thread(target=trap_loop, daemon=True).start()
+        threading.Thread(target=backup_loop, daemon=True).start()
+        threading.Thread(target=update_loop, daemon=True).start()
+
+
 if __name__ == "__main__":
-    init_db()
     if WEB_PASS in ("admin", ""):
         print("⚠ ВНИМАНИЕ: пароль по умолчанию (admin). Задайте WEB_PASS или используйте install.sh.")
-    am_p = cluster_am_i_primary()
-    print(f"cluster: узел {CLUSTER_NODE_ID} — {'PRIMARY' if am_p else 'STANDBY/READ-ONLY'}; "
-          f"режим={'local-sqlite-http-replica' if CLUSTER_ENABLED else 'single'}")
-    if CLUSTER_ENABLED:
-        if not CLUSTER_PEERS or not CLUSTER_SECRET:
-            print("⚠ Кластер включён, но CLUSTER_PEERS или CLUSTER_SECRET не заданы")
-        threading.Thread(target=cluster_loop, daemon=True).start()
-    threading.Thread(target=monitor_loop, daemon=True).start()
-    threading.Thread(target=clients_loop, daemon=True).start()
-    threading.Thread(target=fdb_loop, daemon=True).start()
-    threading.Thread(target=tg_bot_loop, daemon=True).start()
-    threading.Thread(target=daily_report_loop, daemon=True).start()
-    threading.Thread(target=trap_loop, daemon=True).start()       # v3: SNMP traps (UDP/162)
-    threading.Thread(target=backup_loop, daemon=True).start()     # автоматические и еженедельные копии
-    threading.Thread(target=update_loop, daemon=True).start()     # v5: git auto-update
+    start_background_threads()
     print(f"Switch Monitor: http://0.0.0.0:{PORT}  (логин {WEB_USER})")
     app.run(host="0.0.0.0", port=PORT, debug=False, threaded=True)

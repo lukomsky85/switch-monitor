@@ -10,7 +10,7 @@
 #   sudo bash install.sh uninstall                    — удаление службы
 #
 # NFS и sshfs больше не используются. Между узлами нужны TCP-порт приложения и VRRP.
-# Файлы app.py и requirements.txt должны лежать рядом со скриптом.
+# Файлы app.py, gunicorn.conf.py и requirements.txt должны лежать рядом со скриптом.
 set -euo pipefail
 
 APP_NAME="switch-monitor"
@@ -121,7 +121,7 @@ if [[ "$MODE" == "uninstall" ]]; then
     exit 0
 fi
 
-for f in app.py requirements.txt; do
+for f in app.py gunicorn.conf.py requirements.txt; do
     [[ -f "${SRC_DIR}/${f}" ]] || { echo "Не найден ${SRC_DIR}/${f}" >&2; exit 1; }
 done
 
@@ -153,6 +153,7 @@ mkdir -p "${APP_DIR}" "${DATA_DIR}"
 
 echo "==> Копирование программы в ${APP_DIR}"
 install -m 0644 "${SRC_DIR}/app.py" "${APP_DIR}/app.py"
+install -m 0644 "${SRC_DIR}/gunicorn.conf.py" "${APP_DIR}/gunicorn.conf.py"
 install -m 0644 "${SRC_DIR}/requirements.txt" "${APP_DIR}/requirements.txt"
 
 cat > "${APP_DIR}/.gitignore" <<EOF
@@ -421,7 +422,7 @@ User=${APP_USER}
 Group=${APP_USER}
 EnvironmentFile=${ENV_FILE}
 WorkingDirectory=${APP_DIR}
-ExecStart=${APP_DIR}/venv/bin/python ${APP_DIR}/app.py
+ExecStart=${APP_DIR}/venv/bin/gunicorn -c ${APP_DIR}/gunicorn.conf.py app:app
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
