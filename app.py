@@ -6,6 +6,7 @@ Switch Monitor — простой мониторинг свичей с веб-и
 Переменные окружения: PORT, WEB_USER, WEB_PASS, SECRET_KEY, DB_PATH,
 STORM_THRESHOLD (по умолч. 5), EVENTS_KEEP_DAYS (90), TRUSTED_HOSTS (host1,host2 — для reverse-proxy)
 """
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -15,6 +16,7 @@ import random
 import secrets
 import platform
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -30,7 +32,7 @@ from urllib.parse import quote, urlparse
 
 import requests
 from flask import (Flask, Response, flash, jsonify, redirect, render_template,
-                   request, url_for)
+                   request, send_file, url_for)
 from jinja2 import DictLoader
 from markupsafe import Markup
 
@@ -59,6 +61,16 @@ def decode_text(b, enc="auto"):
     return b.decode(enc, "replace")
 HIST_MAX_PER_PORT = int(os.environ.get("HISTORY_MAX_PER_PORT", "30"))   # порты с большим числом MAC (аплинки) не запоминаем
 HIST_KEEP_DAYS = int(os.environ.get("MAC_HISTORY_DAYS", "90"))
+
+# Резервные копии хранятся отдельно от БД и не попадают внутрь самого снимка.
+BACKUP_DIR = os.environ.get("BACKUP_DIR", os.path.join(os.path.dirname(DB_PATH), "backups"))
+BACKUP_INTERVAL_HOURS = max(1, int(os.environ.get("BACKUP_INTERVAL_HOURS", "24")))
+BACKUP_KEEP_DAILY = max(1, int(os.environ.get("BACKUP_KEEP_DAILY", "7")))
+BACKUP_KEEP_WEEKLY = max(0, int(os.environ.get("BACKUP_KEEP_WEEKLY", "4")))
+BACKUP_KEEP_MANUAL = max(1, int(os.environ.get("BACKUP_KEEP_MANUAL", "20")))
+BACKUP_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.db\.gz$")
+BACKUP_CATEGORIES = {"daily": BACKUP_KEEP_DAILY, "weekly": BACKUP_KEEP_WEEKLY, "manual": BACKUP_KEEP_MANUAL}
+_backup_lock = threading.RLock()
 
 DEFAULTS = {
     "tg_token": "",
@@ -518,6 +530,161 @@ def cluster_loop():
         time.sleep(CLUSTER_REPLICATION_INTERVAL)
 
 
+# ───────────────────────── Резервные копии ─────────────────────────
+def _backup_file(category, name):
+    """Безопасный путь к существующей копии без возможности path traversal."""
+    if category not in BACKUP_CATEGORIES or not BACKUP_NAME_RE.fullmatch(name):
+        raise ValueError("некорректное имя резервной копии")
+    root = os.path.realpath(os.path.join(BACKUP_DIR, category))
+    path = os.path.realpath(os.path.join(root, name))
+    if os.path.dirname(path) != root:
+        raise ValueError("некорректное имя резервной копии")
+    if not os.path.isfile(path):
+        raise FileNotFoundError("резервная копия не найдена")
+    return path
+
+
+def _prune_backups_locked(category):
+    keep = BACKUP_CATEGORIES[category]
+    directory = os.path.join(BACKUP_DIR, category)
+    files = [os.path.join(directory, n) for n in os.listdir(directory)
+             if BACKUP_NAME_RE.fullmatch(n)]
+    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for path in files[keep:]:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _newest_backup(category):
+    directory = os.path.join(BACKUP_DIR, category)
+    try:
+        files = [os.path.join(directory, n) for n in os.listdir(directory)
+                 if BACKUP_NAME_RE.fullmatch(n)]
+    except OSError:
+        return None
+    return max(files, key=os.path.getmtime) if files else None
+
+
+def _format_bytes(size):
+    value = float(size)
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if value < 1024 or unit == "ГБ":
+            return f"{value:.0f} {unit}" if unit == "Б" else f"{value:.1f} {unit}"
+        value /= 1024
+
+
+def list_backups():
+    out = []
+    for category in BACKUP_CATEGORIES:
+        directory = os.path.join(BACKUP_DIR, category)
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        for name in names:
+            if not BACKUP_NAME_RE.fullmatch(name):
+                continue
+            path = os.path.join(directory, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            out.append({
+                "id": f"{category}/{name}", "category": category, "name": name,
+                "size": st.st_size, "size_human": _format_bytes(st.st_size),
+                "created": datetime.fromtimestamp(st.st_mtime).strftime(TS_FMT),
+                "age_sec": max(0, int(time.time() - st.st_mtime)),
+            })
+    out.sort(key=lambda b: b["created"], reverse=True)
+    return out
+
+
+def create_backup(category="manual", reason="manual"):
+    """Согласованный SQLite online-backup, gzip и атомарная публикация файла."""
+    if category not in ("daily", "manual"):
+        raise ValueError("некорректная категория резервной копии")
+    reason = re.sub(r"[^a-z0-9-]", "", reason.lower())[:24] or "manual"
+    with _backup_lock:
+        directory = os.path.join(BACKUP_DIR, category)
+        os.makedirs(directory, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        name = f"switch-monitor-{stamp}-{reason}.db.gz"
+        final = os.path.join(directory, name)
+        fd_db, tmp_db = tempfile.mkstemp(prefix=".backup-db-", dir=BACKUP_DIR)
+        os.close(fd_db)
+        fd_gz, tmp_gz = tempfile.mkstemp(prefix=".backup-gz-", dir=BACKUP_DIR)
+        os.close(fd_gz)
+        try:
+            src = sqlite3.connect(DB_PATH, timeout=30)
+            dst = sqlite3.connect(tmp_db)
+            try:
+                src.backup(dst)
+                dst.commit()
+                errors = [r[0] for r in dst.execute("PRAGMA integrity_check")]
+                if errors != ["ok"]:
+                    raise ValueError("integrity_check: " + "; ".join(errors[:3]))
+            finally:
+                dst.close()
+                src.close()
+            with open(tmp_db, "rb") as raw, gzip.open(tmp_gz, "wb", compresslevel=6) as packed:
+                shutil.copyfileobj(raw, packed, 1024 * 1024)
+            os.replace(tmp_gz, final)
+            _prune_backups_locked(category)
+            if category == "daily" and BACKUP_KEEP_WEEKLY:
+                weekly = _newest_backup("weekly")
+                if not weekly or time.time() - os.path.getmtime(weekly) >= 7 * 86400:
+                    weekly_dir = os.path.join(BACKUP_DIR, "weekly")
+                    os.makedirs(weekly_dir, exist_ok=True)
+                    shutil.copy2(final, os.path.join(weekly_dir, name))
+                    _prune_backups_locked("weekly")
+            print(f"backup: создана копия {category}/{name}")
+            return next(b for b in list_backups() if b["id"] == f"{category}/{name}")
+        finally:
+            for path in (tmp_db, tmp_gz):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+
+def restore_backup(category, name):
+    """Перед восстановлением создаёт спасательную копию текущего состояния."""
+    with _backup_lock:
+        path = _backup_file(category, name)
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".restore-", dir=BACKUP_DIR)
+        try:
+            # Сначала распаковываем выбранную копию: retention спасательной копии
+            # может удалить исходный файл, но не повлияет на уже подготовленный снимок.
+            with gzip.open(path, "rb") as packed, os.fdopen(fd, "wb") as raw:
+                shutil.copyfileobj(packed, raw, 1024 * 1024)
+            safety = create_backup("manual", "pre-restore")
+            _cluster_apply_snapshot(tmp)       # включает integrity_check и проверку таблиц
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    print(f"backup: восстановлена копия {category}/{name}")
+    return safety
+
+
+def backup_loop():
+    """Первый запуск через 20 секунд, далее проверка расписания раз в минуту."""
+    time.sleep(20)
+    while True:
+        try:
+            if cluster_am_i_primary():
+                latest = _newest_backup("daily")
+                if not latest or time.time() - os.path.getmtime(latest) >= BACKUP_INTERVAL_HOURS * 3600:
+                    create_backup("daily", "auto")
+        except Exception as e:  # noqa: BLE001
+            print("backup error:", e)
+        time.sleep(60)
+
+
 # ───────────────────────── Обновление через Git ─────────────────────────
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -599,6 +766,11 @@ def git_apply_update():
     rc, branch, _ = _git_run(["rev-parse", "--abbrev-ref", "HEAD"])
     if rc != 0 or branch in ("HEAD", "?"):
         return False, "detached HEAD — обновление невозможно"
+    # До изменения кода сохраняем согласованную копию БД. Без неё обновление запрещено.
+    try:
+        backup = create_backup("manual", "pre-update")
+    except Exception as e:  # noqa: BLE001
+        return False, f"резервная копия перед обновлением не создана: {e}"
     # Pull (fast-forward only — не делаем merge)
     rc, out, err = _git_run(["pull", "--ff-only", "origin", branch], timeout=120)
     if rc != 0:
@@ -620,7 +792,8 @@ def git_apply_update():
         notify(f"🔄 Git-обновление применено{deps_msg}: {out[:80]}")
     except Exception:  # noqa: BLE001
         pass
-    return True, f"обновление применено{deps_msg}. Перезапуск через 2 сек."
+    return True, (f"обновление применено{deps_msg}. Перезапуск через 2 сек. "
+                  f"Копия БД: {backup['id']}")
 
 
 def _trigger_restart(delay=2):
@@ -3312,6 +3485,82 @@ def config_import():
     return redirect(url_for("index"))
 
 
+# ───────────────────────── Резервные копии ─────────────────────────
+@app.route("/backups")
+@auth
+def backups_page():
+    labels = {"daily": "Авто", "weekly": "Еженедельная", "manual": "Ручная / служебная"}
+    return render_template(
+        "backups.html", backups=list_backups(), category_labels=labels,
+        interval=BACKUP_INTERVAL_HOURS, retention=BACKUP_CATEGORIES,
+        can_write=cluster_am_i_primary(),
+    )
+
+
+@app.route("/backups/create", methods=["POST"])
+@auth
+def backup_create():
+    try:
+        backup = create_backup("manual", "manual")
+        flash(f"Резервная копия создана: {backup['name']} ({backup['size_human']})")
+    except Exception as e:  # noqa: BLE001
+        flash(f"Не удалось создать резервную копию: {e}")
+    return redirect(url_for("backups_page"))
+
+
+@app.route("/backups/<category>/<name>/download")
+@auth
+def backup_download(category, name):
+    try:
+        path = _backup_file(category, name)
+    except (ValueError, FileNotFoundError):
+        return Response("Резервная копия не найдена", 404)
+    return send_file(path, mimetype="application/gzip", as_attachment=True,
+                     download_name=name, conditional=True)
+
+
+@app.route("/backups/<category>/<name>/restore", methods=["POST"])
+@auth
+def backup_restore(category, name):
+    try:
+        safety = restore_backup(category, name)
+        flash(f"БД восстановлена из {name}. Состояние перед восстановлением: {safety['id']}")
+    except Exception as e:  # noqa: BLE001
+        flash(f"Восстановление не выполнено: {e}")
+    return redirect(url_for("backups_page"))
+
+
+@app.route("/api/backups")
+@auth
+def api_backups():
+    return jsonify(ok=True, backups=list_backups(), interval_hours=BACKUP_INTERVAL_HOURS,
+                   retention=BACKUP_CATEGORIES, primary=cluster_am_i_primary())
+
+
+@app.route("/api/backups/create", methods=["POST"])
+@auth
+def api_backup_create():
+    try:
+        return jsonify(ok=True, backup=create_backup("manual", "manual")), 201
+    except Exception as e:  # noqa: BLE001
+        return jsonify(ok=False, err=f"не удалось создать резервную копию: {e}"), 500
+
+
+@app.route("/api/backups/<category>/<name>/restore", methods=["POST"])
+@auth
+def api_backup_restore(category, name):
+    try:
+        safety = restore_backup(category, name)
+        return jsonify(ok=True, restored=f"{category}/{name}", safety_backup=safety,
+                       message="База данных восстановлена; спасательная копия создана")
+    except FileNotFoundError as e:
+        return jsonify(ok=False, err=str(e)), 404
+    except (ValueError, OSError, sqlite3.Error) as e:
+        return jsonify(ok=False, err=f"восстановление не выполнено: {e}"), 400
+    except Exception as e:  # noqa: BLE001
+        return jsonify(ok=False, err=f"восстановление не выполнено: {e}"), 500
+
+
 @app.route("/add", methods=["POST"])
 @auth
 def add():
@@ -4609,6 +4858,10 @@ document.getElementById('switchover-btn').onclick=function(){
 <label class="chk" style="margin-top:0"><input type="checkbox" name="with_settings" value="1"> Загрузить также настройки Telegram и мониторинга</label>
 <button class="btn primary">{{ icon('upload') }} Загрузить конфигурацию</button></form></div>
 </div>
+<div class="card"><h3 class="h">{{ icon('save') }}Резервные копии и восстановление</h3>
+<p class="muted" style="margin-top:0">Автоматические и ручные снимки всей БД, скачивание архивов и восстановление с обязательной спасательной копией.</p>
+<a class="btn primary" href="{{ url_for('backups_page') }}">{{ icon('save') }} Открыть резервные копии</a>
+</div>
 <script>
 // Git-обновление: AJAX-загрузка информации о репозитории
 (function(){
@@ -4640,7 +4893,7 @@ document.getElementById('switchover-btn').onclick=function(){
    box.innerHTML=h;
    var applyBtn=document.getElementById('applyupdate');
    if(applyBtn)applyBtn.onclick=function(){
-    if(!confirm('Применить git-обновление?\\n\\nСервис перезапустится через 2 сек.\\nВеб-интерфейс будет недоступен ~5 сек.'))return;
+    if(!confirm('Применить git-обновление?\\n\\nПеред обновлением будет создана резервная копия БД. Если её создать не удастся, обновление не начнётся.\\nСервис перезапустится через 2 сек. Веб-интерфейс будет недоступен ~5 сек.'))return;
     applyBtn.disabled=true;applyBtn.textContent='обновляю…';
     fetch('{{ url_for("api_update_apply") }}',{method:'POST',credentials:'same-origin'})
      .then(function(r){return r.json();})
@@ -4657,6 +4910,33 @@ document.getElementById('switchover-btn').onclick=function(){
  function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 })();
 </script>
+{% endblock %}""",
+
+"backups.html": r"""{% extends "base.html" %}{% block body %}
+<div class="card"><h3 class="h">{{ icon('save') }}Резервные копии</h3>
+<p class="muted" style="margin-top:0">Согласованные снимки SQLite в формате <code>.db.gz</code>. Копии хранятся локально на этом узле, отдельно от рабочей БД.</p>
+<div class="toolbar2">
+{% if can_write %}<form method="post" action="{{ url_for('backup_create') }}" style="margin:0" onsubmit="this.querySelector('button').disabled=true">
+<button type="submit" class="btn primary">{{ icon('plus') }} Создать копию сейчас</button></form>{% endif %}
+<a class="btn" href="{{ url_for('settings') }}">{{ icon('sliders') }} Настройки</a>
+</div>
+<small>Автоматическая копия — каждые {{ interval }} ч, если узел primary. Хранятся: авто — {{ retention.daily }}, еженедельные — {{ retention.weekly }}, ручные и служебные — {{ retention.manual }}. Перед Git-обновлением и восстановлением создаются дополнительные служебные копии.</small>
+</div>
+<div class="card tablecard"><div class="scroll"><table><thead><tr><th>Создана</th><th>Тип</th><th>Файл</th><th>Размер</th><th></th></tr></thead><tbody>
+{% for b in backups %}<tr>
+<td class="mono" style="white-space:nowrap">{{ b.created }}</td>
+<td><span class="tag">{{ category_labels[b.category] }}</span></td>
+<td class="mono" style="white-space:normal;min-width:280px;word-break:break-all">{{ b.name }}</td>
+<td style="white-space:nowrap">{{ b.size_human }}</td>
+<td><div class="acts">
+<a class="ib" href="{{ url_for('backup_download', category=b.category, name=b.name) }}" title="Скачать копию" aria-label="Скачать копию">{{ icon('download') }}</a>
+{% if can_write %}<form method="post" action="{{ url_for('backup_restore', category=b.category, name=b.name) }}" style="margin:0"
+ onsubmit="if(!confirm('Восстановить базу данных из {{ b.name }}?\n\nТекущие данные будут заменены. Перед этим автоматически будет создана спасательная копия.'))return false;this.querySelector('button').disabled=true;return true">
+<button type="submit" class="ib danger" title="Восстановить из этой копии" aria-label="Восстановить из этой копии">{{ icon('upload') }}</button></form>{% endif %}
+</div></td></tr>
+{% else %}<tr><td colspan="5" class="empty">Резервных копий пока нет{% if can_write %} — создайте первую вручную или дождитесь автоматического запуска{% endif %}.</td></tr>{% endfor %}
+</tbody></table></div></div>
+<small>Восстановление заменяет содержимое локальной БД. В кластере эти действия доступны только на primary; standby показывает свои локальные файлы копий.</small>
 {% endblock %}""",
 
 "events.html": r"""{% extends "base.html" %}{% block body %}
@@ -5044,6 +5324,7 @@ if __name__ == "__main__":
     threading.Thread(target=tg_bot_loop, daemon=True).start()
     threading.Thread(target=daily_report_loop, daemon=True).start()
     threading.Thread(target=trap_loop, daemon=True).start()       # v3: SNMP traps (UDP/162)
+    threading.Thread(target=backup_loop, daemon=True).start()     # автоматические и еженедельные копии
     threading.Thread(target=update_loop, daemon=True).start()     # v5: git auto-update
     print(f"Switch Monitor: http://0.0.0.0:{PORT}  (логин {WEB_USER})")
     app.run(host="0.0.0.0", port=PORT, debug=False, threaded=True)
