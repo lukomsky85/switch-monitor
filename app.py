@@ -20,6 +20,7 @@ import socket
 import ssl
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -104,13 +105,29 @@ DEFAULTS = {
 }
 
 # ───────────────────────── Кластер (active-passive HA) ─────────────────────────
-# Несколько экземпляров Switch Monitor с общей SQLite-БД на NFS-шаре.
-# Один узел — primary (делает опрос свичей, отправку тревог, приём traps),
-# остальные — standby (живые, отдают веб-UI, готовы стать primary при отказе).
+# У каждого узла своя ЛОКАЛЬНАЯ SQLite-БД. keepalived/VRRP единолично назначает
+# роль MASTER, а standby забирает согласованные снимки БД у primary по HTTP(S).
+# Общая БД на NFS/sshfs не используется: она исчезала вместе с мастером и не
+# обеспечивала надёжные блокировки SQLite/WAL на сетевой файловой системе.
+CLUSTER_ENABLED = os.environ.get("CLUSTER_ENABLED", "0").strip() == "1"
 CLUSTER_NODE_ID = os.environ.get("CLUSTER_NODE_ID", "").strip() or socket.gethostname()
-CLUSTER_HEARTBEAT_TTL = int(os.environ.get("CLUSTER_HEARTBEAT_TTL", "60"))   # секунд — primary «умер» если heartbeat старше
-CLUSTER_HEARTBEAT_INTERVAL = int(os.environ.get("CLUSTER_HEARTBEAT_INTERVAL", "15"))  # секунд между heartbeat'ами
-_cluster_primary_cache = {"is_primary": False, "ts": 0}   # кэш на 5 секунд чтобы не дёргать БД
+CLUSTER_PEERS = tuple(p.strip().rstrip("/") for p in os.environ.get("CLUSTER_PEERS", "").split(",") if p.strip())
+CLUSTER_SECRET = os.environ.get("CLUSTER_SECRET", "").strip()
+CLUSTER_ROLE_FILE = os.environ.get(
+    "CLUSTER_ROLE_FILE", os.path.join(os.path.dirname(DB_PATH), "cluster-role"))
+CLUSTER_SWITCHOVER_FILE = os.environ.get(
+    "CLUSTER_SWITCHOVER_FILE", os.path.join(os.path.dirname(DB_PATH), "cluster-switchover"))
+CLUSTER_REPLICATION_INTERVAL = max(5, int(os.environ.get("CLUSTER_REPLICATION_INTERVAL", "30")))
+CLUSTER_REPLICATION_TIMEOUT = max(5, int(os.environ.get("CLUSTER_REPLICATION_TIMEOUT", "60")))
+CLUSTER_MAX_SNAPSHOT_BYTES = int(os.environ.get("CLUSTER_MAX_SNAPSHOT_BYTES", str(2 * 1024 ** 3)))
+CLUSTER_TLS_VERIFY = os.environ.get("CLUSTER_TLS_VERIFY", "1").strip() != "0"
+_cluster_role_cache = {"role": "UNKNOWN", "ts": 0.0}
+_cluster_peer_cache = {}
+_cluster_replication_lock = threading.Lock()
+_cluster_replication = {
+    "last_attempt": "", "last_success": "", "last_error": "",
+    "source": "", "bytes": 0, "snapshots": 0, "last_snapshot_sha256": "",
+}
 
 HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.\-]*[A-Za-z0-9])?$")
 IS_WIN = platform.system().lower() == "windows"
@@ -140,6 +157,18 @@ def csrf_guard():
     if host not in ok:
         return Response("Запрос отклонён (CSRF): чужой источник. Для reverse-proxy задайте TRUSTED_HOSTS.", 403)
     return None
+
+
+@app.before_request
+def standby_write_guard():
+    """Изменения принимает только primary, иначе локальные БД узлов разойдутся."""
+    if (request.method in ("GET", "HEAD", "OPTIONS") or not CLUSTER_ENABLED
+            or cluster_am_i_primary()):
+        return None
+    msg = "Этот узел — standby (read-only). Изменения выполняйте через VIP текущего primary."
+    if request.path.startswith("/api/"):
+        return jsonify(ok=False, err=msg), 409
+    return Response(msg, 409)
 
 
 # ───────────────────────── БД ─────────────────────────
@@ -208,14 +237,6 @@ def init_db():
         switch_id INTEGER, ts TEXT, ok INTEGER, latency_ms INTEGER
     );
     CREATE INDEX IF NOT EXISTS uptime_log_sw ON uptime_log(switch_id, ts);
-    CREATE TABLE IF NOT EXISTS cluster_nodes(
-        node_id TEXT PRIMARY KEY,
-        hostname TEXT, ip TEXT,
-        last_heartbeat TEXT,
-        is_primary INTEGER DEFAULT 0,
-        version TEXT,
-        started_at TEXT
-    );
     """)
     cols = {r[1] for r in c.execute("PRAGMA table_info(switches)")}
     for col, ddl in (("snmp_community", "TEXT"), ("snmp_version", "INTEGER DEFAULT 1"),
@@ -264,8 +285,8 @@ def now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-# ───────────────────────── Кластер: heartbeat и primary-выборы ─────────────────────────
-_CLUSTER_VERSION = "v3-cluster"
+# ───────────────────────── Кластер: VRRP-роль и HTTP-репликация ─────────────────────────
+_CLUSTER_VERSION = "v4-local-replica"
 _CLUSTER_STARTED = now()
 
 
@@ -281,135 +302,220 @@ def _my_ip():
         return "127.0.0.1"
 
 
-def cluster_heartbeat():
-    """Обновляет heartbeat этого узла в cluster_nodes. Не меняет is_primary."""
-    ts = now()
-    q("INSERT INTO cluster_nodes(node_id, hostname, ip, last_heartbeat, is_primary, version, started_at) "
-      "VALUES(?,?,?,?,?,?,?) ON CONFLICT(node_id) DO UPDATE SET "
-      "last_heartbeat=excluded.last_heartbeat, ip=excluded.ip, hostname=excluded.hostname",
-      (CLUSTER_NODE_ID, socket.gethostname(), _my_ip(), ts, 0, _CLUSTER_VERSION, _CLUSTER_STARTED))
+def _cluster_role():
+    """Текущее состояние VRRP. Только файл notify-скрипта keepalived задаёт роль."""
+    if not CLUSTER_ENABLED:
+        return "MASTER"
+    if time.monotonic() - _cluster_role_cache["ts"] < 1:
+        return _cluster_role_cache["role"]
+    try:
+        with open(CLUSTER_ROLE_FILE, encoding="ascii") as f:
+            role = f.read(32).strip().upper()
+        if role not in ("MASTER", "BACKUP", "FAULT", "STOP", "DELETED"):
+            role = "UNKNOWN"
+    except (OSError, ValueError):
+        role = "UNKNOWN"                 # fail closed: до notify от keepalived не опрашиваем сеть
+    _cluster_role_cache.update(role=role, ts=time.monotonic())
+    return role
 
 
 def cluster_am_i_primary():
-    """True, если этот узел — активный primary. Кэширует результат на 5 секунд."""
-    # На одиночном узле (без cluster_nodes записей кроме себя) — всегда True
-    if time.time() - _cluster_primary_cache["ts"] < 5:
-        return _cluster_primary_cache["is_primary"]
-    try:
-        me = q("SELECT is_primary, last_heartbeat FROM cluster_nodes WHERE node_id=?",
-               (CLUSTER_NODE_ID,), one=True)
-        if not me:
-            # Нас ещё нет в таблице — мы только запустились. Считаем standby до первого heartbeat.
-            _cluster_primary_cache["is_primary"] = False
-            _cluster_primary_cache["ts"] = time.time()
-            return False
-        # Проверяем, что наш heartbeat не устарел (если устарел — мы не валидный primary)
+    """True только на VRRP MASTER. Одиночный узел всегда primary."""
+    return not CLUSTER_ENABLED or _cluster_role() == "MASTER"
+
+
+def cluster_replication_status():
+    return dict(_cluster_replication)
+
+
+def cluster_auth(f):
+    """Отдельная авторизация межузловых запросов, не зависящая от пароля веб-UI."""
+    @wraps(f)
+    def wrapper(*a, **kw):
+        if not CLUSTER_ENABLED or not CLUSTER_SECRET:
+            return jsonify(ok=False, err="кластер или CLUSTER_SECRET не настроены"), 503
+        supplied = request.headers.get("Authorization", "")
+        expected = "Bearer " + CLUSTER_SECRET
+        if not hmac.compare_digest(supplied.encode(), expected.encode()):
+            return jsonify(ok=False, err="недействительный cluster token"), 401
+        return f(*a, **kw)
+    return wrapper
+
+
+def _cluster_local_info():
+    return {
+        "node_id": CLUSTER_NODE_ID,
+        "hostname": socket.gethostname(),
+        "ip": _my_ip(),
+        "is_primary": cluster_am_i_primary(),
+        "version": _CLUSTER_VERSION,
+        "started_at": _CLUSTER_STARTED,
+    }
+
+
+def _cluster_get(peer, path, stream=False, timeout=None):
+    if not CLUSTER_SECRET:
+        raise RuntimeError("CLUSTER_SECRET не задан")
+    return requests.get(
+        peer.rstrip("/") + path,
+        headers={"Authorization": "Bearer " + CLUSTER_SECRET},
+        stream=stream,
+        timeout=timeout or (3, CLUSTER_REPLICATION_TIMEOUT),
+        verify=CLUSTER_TLS_VERIFY,
+    )
+
+
+def _cluster_poll_peers():
+    """Обновляет кэш состояния соседей; standby забирает снимок у одного primary."""
+    primary_peers = []
+    for peer in CLUSTER_PEERS:
         try:
-            age = (datetime.now() - datetime.strptime(me["last_heartbeat"], TS_FMT)).total_seconds()
-        except (ValueError, TypeError):
-            age = 999
-        is_prim = bool(me["is_primary"]) and age < CLUSTER_HEARTBEAT_TTL
-        _cluster_primary_cache["is_primary"] = is_prim
-        _cluster_primary_cache["ts"] = time.time()
-        return is_prim
-    except Exception:  # noqa: BLE001  — БД недоступна — безопасно считаем standby
-        _cluster_primary_cache["is_primary"] = False
-        _cluster_primary_cache["ts"] = time.time()
-        return False
+            r = _cluster_get(peer, "/api/cluster/peer", timeout=(3, 5))
+            r.raise_for_status()
+            info = r.json()
+            if not info.get("node_id") or info["node_id"] == CLUSTER_NODE_ID:
+                raise ValueError("сосед вернул пустой или совпадающий node_id")
+            info.update(_seen=time.time(), _received=now(), _error="")
+            _cluster_peer_cache[peer] = info
+            if info.get("is_primary"):
+                primary_peers.append(peer)
+        except Exception as e:  # noqa: BLE001 — сосед недоступен, локальная БД остаётся рабочей
+            old = dict(_cluster_peer_cache.get(peer, {}))
+            old["_error"] = str(e)
+            _cluster_peer_cache[peer] = old
+    if cluster_am_i_primary() or not primary_peers:
+        return
+    if len(primary_peers) > 1:
+        _cluster_replication["last_error"] = f"{now()} — несколько primary; репликация приостановлена"
+        return
+    _cluster_replicate(primary_peers[0])
 
 
-def cluster_try_become_primary():
-    """Пытается стать primary, если текущий primary отсутствует или устарел.
-    Возвращает True, если этот узел стал primary."""
-    cutoff = (datetime.now() - timedelta(seconds=CLUSTER_HEARTBEAT_TTL)).strftime(TS_FMT)
-    # Проверяем: есть ли живой primary кроме нас?
-    other = q("SELECT node_id FROM cluster_nodes WHERE is_primary=1 AND node_id != ? AND last_heartbeat >= ?",
-              (CLUSTER_NODE_ID, cutoff), one=True)
-    if other:
-        # Другой узел — живой primary. Если у нас тоже is_primary=1 (устаревший флаг от
-        # до-failover состояния) — сбрасываем, чтобы не было split-brain при возврате.
-        me = q("SELECT is_primary FROM cluster_nodes WHERE node_id=?", (CLUSTER_NODE_ID,), one=True)
-        if me and me["is_primary"]:
-            q("UPDATE cluster_nodes SET is_primary=0 WHERE node_id=?", (CLUSTER_NODE_ID,))
-            _cluster_primary_cache["is_primary"] = False
-            _cluster_primary_cache["ts"] = time.time()
-        return False   # другой узел уже primary и жив
-    # Пытаемся атомарно заявить себя primary — UPDATE с условием NOT EXISTS
-    c = sqlite3.connect(DB_PATH, timeout=10)
+def _cluster_apply_snapshot(path):
+    """Применяет снимок транзакционно, не подменяя файлы работающей WAL-БД."""
+    src = sqlite3.connect(path, timeout=30)
+    dst = None
     try:
-        c.execute("BEGIN IMMEDIATE")
-        cur = c.execute(
-            "UPDATE cluster_nodes SET is_primary=1 WHERE node_id=? "
-            "AND NOT EXISTS (SELECT 1 FROM cluster_nodes WHERE is_primary=1 AND node_id != ? "
-            "AND last_heartbeat >= ?)",
-            (CLUSTER_NODE_ID, CLUSTER_NODE_ID, cutoff))
-        # Сбрасываем is_primary у всех прочих узлов — только один primary в кластере
-        if cur.rowcount > 0:
-            c.execute("UPDATE cluster_nodes SET is_primary=0 WHERE node_id != ?", (CLUSTER_NODE_ID,))
-        c.commit()
-        claimed = cur.rowcount > 0
-    except sqlite3.OperationalError:
-        # database is locked — другой узел держит транзакцию, попробуем в следующий раз
-        try: c.rollback()
-        except Exception: pass
-        claimed = False
+        errors = [r[0] for r in src.execute("PRAGMA integrity_check")]
+        if errors != ["ok"]:
+            raise ValueError("повреждённый снимок SQLite: " + "; ".join(errors[:3]))
+        tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"switches", "settings"}.issubset(tables):
+            raise ValueError("снимок не является БД Switch Monitor")
+        dst = sqlite3.connect(DB_PATH, timeout=30)
+        dst.execute("PRAGMA busy_timeout=30000")
+        src.backup(dst)               # Online Backup API: читатели видят старое или новое состояние целиком
+        dst.commit()
+        local_errors = [r[0] for r in dst.execute("PRAGMA integrity_check")]
+        if local_errors != ["ok"]:
+            raise ValueError("локальная БД после репликации повреждена")
     finally:
-        c.close()
-    if claimed:
-        _cluster_primary_cache["is_primary"] = True
-        _cluster_primary_cache["ts"] = time.time()
-        print(f"cluster: узел {CLUSTER_NODE_ID} стал primary")
-    return claimed
+        src.close()
+        if dst is not None:
+            dst.close()
 
 
-def cluster_release_primary():
-    """Освобождает роль primary (при корректном завершении)."""
+def _cluster_replicate(peer):
+    """Скачивает, проверяет SHA-256/integrity_check и применяет один снимок."""
+    if not _cluster_replication_lock.acquire(blocking=False):
+        return
+    tmp = ""
     try:
-        q("UPDATE cluster_nodes SET is_primary=0 WHERE node_id=?", (CLUSTER_NODE_ID,))
-        _cluster_primary_cache["is_primary"] = False
-        _cluster_primary_cache["ts"] = 0
-    except Exception:  # noqa: BLE001
-        pass
+        if cluster_am_i_primary():
+            return
+        _cluster_replication["last_attempt"] = now()
+        fd, tmp = tempfile.mkstemp(prefix=".replica-", dir=os.path.dirname(DB_PATH))
+        digest = hashlib.sha256()
+        size = 0
+        with os.fdopen(fd, "wb") as out:
+            with _cluster_get(peer, "/api/cluster/snapshot", stream=True) as r:
+                r.raise_for_status()
+                expected_sha = r.headers.get("X-SHA256", "").lower()
+                if len(expected_sha) != 64:
+                    raise ValueError("primary не вернул SHA-256 снимка")
+                length = int(r.headers.get("Content-Length", "0") or 0)
+                if length > CLUSTER_MAX_SNAPSHOT_BYTES:
+                    raise ValueError("снимок превышает CLUSTER_MAX_SNAPSHOT_BYTES")
+                for chunk in r.iter_content(1024 * 1024):
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > CLUSTER_MAX_SNAPSHOT_BYTES:
+                        raise ValueError("поток снимка превышает установленный лимит")
+                    out.write(chunk)
+                    digest.update(chunk)
+        if not size or not hmac.compare_digest(digest.hexdigest(), expected_sha):
+            raise ValueError("SHA-256 снимка не совпал")
+        _cluster_replication.update(source=peer, bytes=size, last_error="")
+        if digest.hexdigest() == _cluster_replication["last_snapshot_sha256"]:
+            _cluster_replication["last_success"] = now()
+            return
+        if not cluster_am_i_primary():
+            _cluster_apply_snapshot(tmp)
+            _cluster_replication.update(
+                last_success=now(), last_error="", last_snapshot_sha256=digest.hexdigest(),
+                snapshots=_cluster_replication["snapshots"] + 1)
+            print(f"cluster: реплика от {peer} применена ({size} байт)")
+    except Exception as e:  # noqa: BLE001 — ошибка репликации не должна остановить standby
+        _cluster_replication["last_error"] = f"{now()} — {e}"
+        print("cluster replication error:", e)
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        _cluster_replication_lock.release()
 
 
 def cluster_status():
-    """Список всех узлов кластера с состоянием. Возвращает list of dict."""
-    cutoff = (datetime.now() - timedelta(seconds=CLUSTER_HEARTBEAT_TTL)).strftime(TS_FMT)
-    rows = q("SELECT * FROM cluster_nodes ORDER BY is_primary DESC, last_heartbeat DESC")
-    out = []
-    for r in rows:
-        try:
-            age = int((datetime.now() - datetime.strptime(r["last_heartbeat"], TS_FMT)).total_seconds())
-        except (ValueError, TypeError):
-            age = -1
+    """Локальный узел + последнее состояние HTTP-соседей, без записей в БД."""
+    me = _cluster_local_info()
+    me.update(last_heartbeat=now(), age_sec=0, alive=True, is_me=True, error="")
+    out = [me]
+    alive_ttl = max(15, CLUSTER_REPLICATION_INTERVAL * 3)
+    for peer in CLUSTER_PEERS:
+        cached = dict(_cluster_peer_cache.get(peer, {}))
+        seen = cached.get("_seen", 0)
+        age = max(0, int(time.time() - seen)) if seen else -1
         out.append({
-            "node_id": r["node_id"],
-            "hostname": r["hostname"],
-            "ip": r["ip"],
-            "last_heartbeat": r["last_heartbeat"],
+            "node_id": cached.get("node_id") or urlparse(peer).netloc,
+            "hostname": cached.get("hostname") or urlparse(peer).hostname or peer,
+            "ip": cached.get("ip") or urlparse(peer).hostname or "",
+            "last_heartbeat": cached.get("_received", ""),
             "age_sec": age,
-            "is_primary": bool(r["is_primary"]),
-            "alive": age >= 0 and age < CLUSTER_HEARTBEAT_TTL,
-            "is_me": r["node_id"] == CLUSTER_NODE_ID,
-            "version": r["version"],
-            "started_at": r["started_at"],
+            "is_primary": bool(cached.get("is_primary")),
+            "alive": age >= 0 and age < alive_ttl,
+            "is_me": False,
+            "version": cached.get("version", ""),
+            "started_at": cached.get("started_at", ""),
+            "error": cached.get("_error", ""),
         })
     return out
 
 
+def cluster_release_primary():
+    """Плановый switchover: track-script keepalived временно уводит узел в FAULT."""
+    if not CLUSTER_ENABLED or not cluster_am_i_primary():
+        return False
+    fd, tmp = tempfile.mkstemp(prefix=".switchover-", dir=os.path.dirname(DB_PATH))
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(now() + "\n")
+        os.replace(tmp, CLUSTER_SWITCHOVER_FILE)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return True
+
+
 def cluster_loop():
-    """Каждые CLUSTER_HEARTBEAT_INTERVAL секунд: heartbeat + попытка стать primary."""
     while True:
         try:
-            cluster_heartbeat()
-            if not cluster_am_i_primary():
-                cluster_try_become_primary()
-            # Чистим мёртвые узлы (heartbeat старше 1 часа)
-            old = (datetime.now() - timedelta(hours=1)).strftime(TS_FMT)
-            q("DELETE FROM cluster_nodes WHERE last_heartbeat < ?", (old,))
+            _cluster_poll_peers()
         except Exception as e:  # noqa: BLE001
-            print("cluster heartbeat error:", e)
-        time.sleep(CLUSTER_HEARTBEAT_INTERVAL)
+            print("cluster peer error:", e)
+        time.sleep(CLUSTER_REPLICATION_INTERVAL)
 
 
 # ───────────────────────── Обновление через Git ─────────────────────────
@@ -1884,7 +1990,8 @@ def get_fdb(sw, force=False):
     res = {"ports": ports, "total": total, "partial": partial}
     FDB_CACHE[sw["id"]] = (time.time(), res)
     try:
-        record_fdb(sw["id"], res)
+        if cluster_am_i_primary():
+            record_fdb(sw["id"], res)
     except Exception as e:  # noqa: BLE001  — история не должна ломать показ текущих данных
         print("mac history error:", e)
     return res
@@ -3147,6 +3254,16 @@ def healthz():
     return jsonify(ok=ok, last_cycle_ago=age), (200 if ok else 503)
 
 
+@app.route("/healthz/ready")
+def healthz_ready():
+    """Проверка keepalived: процесс и локальная БД доступны также на standby."""
+    try:
+        q("SELECT count(*) FROM sqlite_master", one=True)
+        return jsonify(ok=True, node_id=CLUSTER_NODE_ID, primary=cluster_am_i_primary())
+    except Exception as e:  # noqa: BLE001
+        return jsonify(ok=False, err=str(e)), 503
+
+
 @app.route("/api/check-now", methods=["POST"])
 @auth
 def api_check_now():
@@ -3377,7 +3494,7 @@ def ports_macs(sid):
     force = request.args.get("refresh") == "1"
     s = get_settings()
     mt_on = s["mt_enabled"] == "1" and bool(s["mt_host"].strip())
-    if force and mt_on:
+    if force and mt_on and cluster_am_i_primary():
         update_clients()
     mode, note = "snmp", ""
     try:
@@ -3392,7 +3509,8 @@ def ports_macs(sid):
                 f"({info['how']}), привязки к портам свича нет")
         fdb = {"ports": {0: [(r["mac"], 0) for r in info["now"]]}, "total": len(info["now"]), "partial": False}
         try:
-            record_behind(sw)
+            if cluster_am_i_primary():
+                record_behind(sw)
         except Exception as e2:  # noqa: BLE001
             print("behind error:", e2)
     known = {r["mac"]: r for r in q("SELECT * FROM clients")}
@@ -3488,50 +3606,107 @@ def api_traps():
     )
 
 
+@app.route("/api/cluster/peer")
+@cluster_auth
+def api_cluster_peer():
+    """Межузловой heartbeat по HTTP; не зависит от доступности какой-либо другой БД."""
+    return jsonify(ok=True, **_cluster_local_info())
+
+
+@app.route("/api/cluster/snapshot")
+@cluster_auth
+def api_cluster_snapshot():
+    """Согласованный online-backup локальной БД primary, включая изменения из WAL."""
+    if not cluster_am_i_primary():
+        return jsonify(ok=False, err="снимки отдаёт только primary"), 409
+    fd, tmp = tempfile.mkstemp(prefix=".snapshot-", dir=os.path.dirname(DB_PATH))
+    os.close(fd)
+    try:
+        src = sqlite3.connect(DB_PATH, timeout=30)
+        dst = sqlite3.connect(tmp)
+        try:
+            src.backup(dst)
+            dst.commit()
+            errors = [r[0] for r in dst.execute("PRAGMA integrity_check")]
+            if errors != ["ok"]:
+                raise ValueError("integrity_check: " + "; ".join(errors[:3]))
+        finally:
+            dst.close()
+            src.close()
+        size = os.path.getsize(tmp)
+        if size > CLUSTER_MAX_SNAPSHOT_BYTES:
+            os.unlink(tmp)
+            return jsonify(ok=False, err="снимок превышает CLUSTER_MAX_SNAPSHOT_BYTES"), 413
+        digest = hashlib.sha256()
+        with open(tmp, "rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(block)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+    def stream():
+        try:
+            with open(tmp, "rb") as f:
+                for block in iter(lambda: f.read(1024 * 1024), b""):
+                    yield block
+        finally:
+            cleanup()               # нормальное завершение или обрыв соединения
+
+    def cleanup():
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+    response = Response(stream(), mimetype="application/octet-stream", direct_passthrough=True, headers={
+        "Content-Length": str(size),
+        "Content-Disposition": "attachment; filename=monitor-replica.db",
+        "X-SHA256": digest.hexdigest(),
+        "X-Cluster-Node": CLUSTER_NODE_ID,
+        "Cache-Control": "no-store",
+    })
+    response.call_on_close(cleanup)
+    return response
+
+
 @app.route("/api/cluster")
 @auth
 def api_cluster():
-    """Состояние кластера — список узлов, кто primary, failover-статус."""
+    """VRRP-роль, состояние соседей и последней HTTP-репликации."""
     nodes = cluster_status()
     me_primary = cluster_am_i_primary()
     primary_node = next((n for n in nodes if n["is_primary"] and n["alive"]), None)
     return jsonify(
+        enabled=CLUSTER_ENABLED,
+        mode="local-sqlite-http-replica",
         node_id=CLUSTER_NODE_ID,
         am_i_primary=me_primary,
         primary=primary_node,
         nodes=nodes,
-        heartbeat_ttl=CLUSTER_HEARTBEAT_TTL,
-        heartbeat_interval=CLUSTER_HEARTBEAT_INTERVAL,
+        replication_interval=CLUSTER_REPLICATION_INTERVAL,
+        replication=cluster_replication_status(),
     )
 
 
 @app.route("/api/cluster/switchover", methods=["POST"])
 @auth
 def api_cluster_switchover():
-    """Ручное переключение primary с этого узла на другой.
-    Текущий узел освобождает роль primary — ближайший standby заберёт её
-    через ~CLUSTER_HEARTBEAT_INTERVAL секунд (15 по умолчанию).
-
-    Используется, когда мастер восстановился и вы хотите вернуть ему primary,
-    или для планового обслуживания: переключили primary на слейв, перезапустили мастер.
-
-    После переключения нужно дождаться, чтобы VIP тоже переехал:
-    - С stop keepalived на текущем узле — VIP мгновенно переедет на резерв.
-    - Или подождать ~60 сек (если nopreempt) и вручную перенести VIP."""
-    if not cluster_am_i_primary():
+    """Плановое переключение приложения и VIP одним действием через keepalived."""
+    if not CLUSTER_ENABLED:
+        return jsonify(ok=False, err="кластер не включён"), 400
+    if not cluster_release_primary():
         return jsonify(ok=False, err="этот узел не primary — переключать нечего"), 400
-    cluster_release_primary()
-    # Сбрасываем кэш, чтобы AM_I_PRIMARY сразу вернул False
-    _cluster_primary_cache["is_primary"] = False
-    _cluster_primary_cache["ts"] = time.time()
-    # Записываем событие в журнал
     try:
-        notify(f"🔄 Плановое переключение primary: узел {CLUSTER_NODE_ID} освободил роль")
+        notify(f"🔄 Плановое переключение primary и VIP: узел {CLUSTER_NODE_ID} уходит в FAULT")
     except Exception:  # noqa: BLE001
         pass
     return jsonify(
         ok=True,
-        message=f"узел {CLUSTER_NODE_ID} освободил primary. Standby заберёт роль через ~{CLUSTER_HEARTBEAT_INTERVAL} сек.",
+        message=f"Запрошено переключение узла {CLUSTER_NODE_ID}. VIP и роль primary переедут на резервный узел.",
         released_at=now(),
     )
 
@@ -3652,7 +3827,9 @@ def settings():
                            pending=q("SELECT COUNT(*) c FROM outbox", one=True)["c"],
                            trap_stats=TRAP_STATS, trap_port=SNMP_TRAP_PORT,
                            cluster_nodes=cluster_status(), cluster_am_primary=cluster_am_i_primary(),
-                           cluster_node_id=CLUSTER_NODE_ID)
+                           cluster_node_id=CLUSTER_NODE_ID, cluster_enabled=CLUSTER_ENABLED,
+                           cluster_replication=cluster_replication_status(),
+                           cluster_replication_interval=CLUSTER_REPLICATION_INTERVAL)
 
 
 @app.route("/settings/chats", methods=["POST"])
@@ -4090,6 +4267,7 @@ td .sub.dn{white-space:normal;max-width:340px;line-height:1.3}
 <a href="{{ url_for('settings') }}" class="{{ 'on' if ep.startswith('settings') or ep.startswith('config') }}">{{ icon('sliders') }}<span class="nav-t">Настройки</span></a>
 </nav><button id="theme" type="button" title="Светлая / тёмная тема"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 010 18z" fill="currentColor"/></svg></button></div></header>
 <main><div class="wrap">{% for m in get_flashed_messages() %}<div class="flash">{{ m }}</div>{% endfor %}
+{% if cluster_enabled and not cluster_am_i_primary() %}<div class="flash"><b>Standby, read-only.</b> Показана последняя реплика локальной БД. Изменения и ручной опрос выполняйте через VIP текущего primary.</div>{% endif %}
 {% block body %}{% endblock %}</div></main>
 <script>
 document.getElementById('theme').onclick=function(){var r=document.documentElement;
@@ -4323,55 +4501,58 @@ render();stamp();
 </div>
 
 <div class="card" style="margin-top:16px"><h3 class="h">{{ icon('router') }}Кластер (active-passive HA)</h3>
-<p class="muted" style="margin-top:0">Несколько экземпляров с общей SQLite-БД (NFS-шара). Один узел — <b>primary</b> (опрашивает свичи, шлёт тревоги, принимает traps), остальные — <b>standby</b> (живые, готовы стать primary за ~60 с при отказе).</p>
+<p class="muted" style="margin-top:0">У каждого узла своя локальная SQLite-БД. keepalived назначает primary вместе с VIP, а standby получает согласованные снимки БД по HTTP(S). NFS и sshfs не нужны.</p>
 <div class="grid2"><div>
 <p style="margin-top:0"><b>Этот узел:</b> <code>{{ cluster_node_id }}</code>
-{% if cluster_am_primary %}<span class="pill up">PRIMARY</span>
-{% else %}<span class="pill unknown">STANDBY</span>{% endif %}</p>
-<p><b>Узлов в кластере:</b> {{ cluster_nodes|length }}</p>
-{% if cluster_am_primary %}
+{% if not cluster_enabled %}<span class="pill unknown">SINGLE</span>
+{% elif cluster_am_primary %}<span class="pill up">PRIMARY</span>
+{% else %}<span class="pill unknown">STANDBY / READ-ONLY</span>{% endif %}</p>
+{% if cluster_enabled %}<p><b>Узлов в кластере:</b> {{ cluster_nodes|length }}</p>{% endif %}
+{% if cluster_enabled and cluster_am_primary %}
 <form method="post" action="{{ url_for('api_cluster_switchover') }}" id="swform" style="margin-top:8px">
-<button type="button" class="btn" id="switchover-btn">{{ icon('repeat') }} Освободить primary (failover)</button>
+<button type="button" class="btn" id="switchover-btn">{{ icon('repeat') }} Переключить primary и VIP</button>
 </form>
 <script>
 document.getElementById('switchover-btn').onclick=function(){
- if(!confirm('Освободить роль primary?\\n\\nStandby заберёт её через ~15 сек.\\nVIP останется на этом узле, пока не перезапустите keepalived — поэтому traps могут теряться ~60 сек, пока VIP не переедет.\\n\\nПродолжить?'))return;
+ if(!confirm('Переключить primary и VIP на резервный узел?\\n\\nЭтот узел временно перейдёт в FAULT. После восстановления автоматического возврата не будет (nopreempt).\\n\\nПродолжить?'))return;
  var btn=this;btn.disabled=true;btn.textContent='переключаю…';
  fetch('{{ url_for("api_cluster_switchover") }}',{method:'POST',credentials:'same-origin'})
   .then(function(r){return r.json();})
   .then(function(d){alert(d.ok?d.message:'Ошибка: '+(d.err||'неизвестно'));location.reload();})
-  .catch(function(e){alert('Ошибка: '+e);btn.disabled=false;btn.textContent='Освободить primary (failover)';});
+  .catch(function(e){alert('Ошибка: '+e);btn.disabled=false;btn.textContent='Переключить primary и VIP';});
 };
 </script>
-{% else %}
-<small class="muted">Этот узел — standby. Чтобы он стал primary, выполните switchover на текущем primary.</small>
+{% elif cluster_enabled %}
+<small class="muted">Standby доступен только для чтения. При получении роли VRRP MASTER он начнёт опрос с последней реплики.</small>
 {% endif %}
 </div><div>
 <small><b>Как настроить кластер:</b></small>
 <ul style="margin:6px 0 0 18px;padding:0;font-size:13px">
-<li>Разверните Switch Monitor на 2+ серверах</li>
-<li>Смонтируйте NFS-шару с БД: <code>mount nfs-server:/share /var/lib/switch-monitor</code></li>
-<li>На каждом узле задайте уникальный <code>CLUSTER_NODE_ID</code> в <code>/etc/switch-monitor.env</code></li>
-<li>Используйте VIP (keepalived с <code>nopreempt</code>) для веб-доступа и trap-получателя</li>
-<li><b>После восстановления мастера</b> роль НЕ возвращается автоматически — используйте «Освободить primary» на текущем primary для ручного переключения</li>
+<li>На первом сервере: <code>sudo bash install.sh master</code>; на резервном: <code>sudo bash install.sh slave IP_МАСТЕРА</code></li>
+<li>На обоих узлах должны совпадать <code>CLUSTER_SECRET</code>, логин и пароль веб-интерфейса</li>
+<li>Откройте между узлами TCP-порт приложения и VRRP (IP protocol 112), для доступа и traps используйте VIP</li>
+<li>Репликация — каждые {{ cluster_replication_interval }} сек; допустимая потеря последних изменений ограничена интервалом репликации и временем отказа</li>
 </ul>
 </div></div>
-{% if cluster_nodes %}
-<div class="scroll" style="margin-top:12px"><table><thead><tr><th>Узел</th><th>Хост</th><th>IP</th><th>Роль</th><th>Последний heartbeat</th><th>Возраст</th><th>Запущен</th></tr></thead><tbody>
+{% if cluster_replication.last_success %}<p><b>Последняя реплика:</b> {{ cluster_replication.last_success }}; {{ cluster_replication.bytes }} байт; применено снимков: {{ cluster_replication.snapshots }}</p>{% endif %}
+{% if cluster_replication.last_error %}<p class="dn"><b>Ошибка репликации:</b> {{ cluster_replication.last_error }}</p>{% endif %}
+{% if cluster_enabled and cluster_nodes %}
+<div class="scroll" style="margin-top:12px"><table><thead><tr><th>Узел</th><th>Хост</th><th>IP</th><th>Роль</th><th>Последний ответ</th><th>Возраст</th><th>Запущен</th></tr></thead><tbody>
 {% for n in cluster_nodes %}
 <tr{% if n.is_me %} style="font-weight:600"{% endif %}>
 <td><code>{{ n.node_id }}</code>{% if n.is_me %} <small class="muted">(этот)</small>{% endif %}</td>
 <td>{{ n.hostname }}</td>
 <td class="mono">{{ n.ip }}</td>
-<td>{% if n.is_primary %}<span class="pill {% if n.alive %}up{% else %}down{% endif %}">{% if n.alive %}PRIMARY{% else %}primary (мёртв){% endif %}</span>{% elif n.alive %}<span class="pill unknown">standby</span>{% else %}<span class="pill down">мёртв</span>{% endif %}</td>
-<td class="mono">{{ n.last_heartbeat }}</td>
+<td>{% if n.is_primary and n.alive %}<span class="pill up">PRIMARY</span>{% elif n.alive %}<span class="pill unknown">standby</span>{% else %}<span class="pill down">недоступен</span>{% endif %}</td>
+<td class="mono">{{ n.last_heartbeat or '—' }}</td>
 <td class="mono">{% if n.age_sec >= 0 %}{{ n.age_sec }} с{% else %}—{% endif %}</td>
-<td class="mono">{{ n.started_at }}</td>
+<td class="mono">{{ n.started_at or '—' }}</td>
 </tr>
+{% if n.error %}<tr><td colspan="7" class="dn">{{ n.error }}</td></tr>{% endif %}
 {% endfor %}</tbody></table></div>
-<small>Heartbeat каждые 15 сек. Primary «умирает» если heartbeat старше 60 сек — тогда standby забирает роль. <b>После восстановления standby остаётся primary</b> — для ручного возврата используйте «Освободить primary».</small>
-{% else %}
-<p class="muted">Узлов пока нет в таблице — запустите сервис, и этот узел зарегистрируется автоматически.</p>
+<small>Роль primary определяется только keepalived, а не записью в БД. При недоступности primary standby сохраняет последнюю локальную реплику и может принять VIP.</small>
+{% elif not cluster_enabled %}
+<p class="muted">Кластер выключен. Для одиночного узла репликация и VRRP не требуются.</p>
 {% endif %}
 </div>
 
@@ -4841,6 +5022,8 @@ _FAV = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><line
         "<rect x='2' y='7' width='20' height='10' rx='2'/><path d='M6 11v2M10 11v2M14 11v2M18 11v2'/></g></svg>")
 app.jinja_env.globals.update(icon=icon, event_view=event_view,
                              oui_lookup=oui_lookup,
+                             cluster_enabled=CLUSTER_ENABLED,
+                             cluster_am_i_primary=cluster_am_i_primary,
                              favicon="data:image/svg+xml," + quote(_FAV))
 
 
@@ -4848,15 +5031,13 @@ if __name__ == "__main__":
     init_db()
     if WEB_PASS in ("admin", ""):
         print("⚠ ВНИМАНИЕ: пароль по умолчанию (admin). Задайте WEB_PASS или используйте install.sh.")
-    # Первичный heartbeat + попытка стать primary (для active-passive кластера)
-    try:
-        cluster_heartbeat()
-        cluster_try_become_primary()
-        am_p = cluster_am_i_primary()
-        print(f"cluster: узел {CLUSTER_NODE_ID} — {'PRIMARY' if am_p else 'STANDBY'}")
-    except Exception as e:  # noqa: BLE001
-        print("cluster init error:", e)
-    threading.Thread(target=cluster_loop, daemon=True).start()    # v4: heartbeat и выборы
+    am_p = cluster_am_i_primary()
+    print(f"cluster: узел {CLUSTER_NODE_ID} — {'PRIMARY' if am_p else 'STANDBY/READ-ONLY'}; "
+          f"режим={'local-sqlite-http-replica' if CLUSTER_ENABLED else 'single'}")
+    if CLUSTER_ENABLED:
+        if not CLUSTER_PEERS or not CLUSTER_SECRET:
+            print("⚠ Кластер включён, но CLUSTER_PEERS или CLUSTER_SECRET не заданы")
+        threading.Thread(target=cluster_loop, daemon=True).start()
     threading.Thread(target=monitor_loop, daemon=True).start()
     threading.Thread(target=clients_loop, daemon=True).start()
     threading.Thread(target=fdb_loop, daemon=True).start()
