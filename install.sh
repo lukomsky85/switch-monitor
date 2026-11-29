@@ -377,19 +377,66 @@ setup_ssh_slave() {
     if ! ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o BatchMode=yes root@"${master}" true 2>/dev/null; then
         echo "⚠ SSH на ${master} требует настройки ключей."
         echo "   Генерирую SSH-ключ на этом узле..."
+        mkdir -p /root/.ssh
         [[ -f /root/.ssh/id_ed25519 ]] || ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519 -N "" -q
-        PUBKEY=$(cat /root/.ssh/id_ed25519.pub 2>/dev/null)
+        echo "   Ключ сгенерирован: /root/.ssh/id_ed25519"
         echo ""
-        echo "   ═══════════════════════════════════════════════"
-        echo "   Добавьте этот ключ на мастер (${master}):"
-        echo "   ═══════════════════════════════════════════════"
-        echo "   sudo mkdir -p /root/.ssh"
-        echo "   echo '${PUBKEY}' >> /root/.ssh/authorized_keys"
-        echo "   sudo systemctl restart sshd"
-        echo "   ═══════════════════════════════════════════════"
+        echo "   Копирую ключ на мастер ${master} автоматически..."
+        echo "   (Введите пароль root от мастера — нужен только один раз)"
         echo ""
-        read -rp "Ключ добавлен на мастер? Продолжить? [y/N]: " OK
-        [[ "$OK" =~ ^[yY] ]] || exit 1
+        # Авто-копирование через ssh-copy-id
+        if command -v ssh-copy-id >/dev/null 2>&1; then
+            ssh-copy-id -i /root/.ssh/id_ed25519.pub -o StrictHostKeyChecking=no root@"${master}" 2>/dev/null && {
+                echo "   ✔ Ключ скопирован на мастер через ssh-copy-id"
+            } || {
+                echo "   ⚠ ssh-copy-id не удалось — пробую вручную через ssh..."
+                cat /root/.ssh/id_ed25519.pub | ssh -o StrictHostKeyChecking=no root@"${master}" \
+                    "mkdir -p /root/.ssh && cat >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys" 2>/dev/null && {
+                    echo "   ✔ Ключ добавлен в authorized_keys на мастере"
+                } || {
+                    echo "   ✖ Не удалось скопировать ключ автоматически." >&2
+                    echo "   Добавьте вручную на мастере (${master}):" >&2
+                    PUBKEY=$(cat /root/.ssh/id_ed25519.pub 2>/dev/null)
+                    echo "   echo '${PUBKEY}' | ssh root@${master} 'cat >> /root/.ssh/authorized_keys'" >&2
+                    read -rp "   Ключ добавлен? Продолжить? [y/N]: " OK
+                    [[ "$OK" =~ ^[yY] ]] || exit 1
+                }
+            }
+        else
+            # ssh-copy-id не установлен — копируем через ssh + cat
+            apt-get install -y openssh-client >/dev/null 2>&1 || true
+            if command -v ssh-copy-id >/dev/null 2>&1; then
+                ssh-copy-id -i /root/.ssh/id_ed25519.pub -o StrictHostKeyChecking=no root@"${master}" 2>/dev/null && {
+                    echo "   ✔ Ключ скопирован на мастер"
+                } || {
+                    echo "   ✖ ssh-copy-id не удалось. Добавьте вручную:" >&2
+                    cat /root/.ssh/id_ed25519.pub
+                    read -rp "   Ключ добавлен на мастер? [y/N]: " OK
+                    [[ "$OK" =~ ^[yY] ]] || exit 1
+                }
+            else
+                cat /root/.ssh/id_ed25519.pub | ssh -o StrictHostKeyChecking=no root@"${master}" \
+                    "mkdir -p /root/.ssh && cat >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys" 2>/dev/null && {
+                    echo "   ✔ Ключ добавлен на мастер через ssh"
+                } || {
+                    echo "   ✖ Не удалось. Публичный ключ:" >&2
+                    cat /root/.ssh/id_ed25519.pub >&2
+                    read -rp "   Добавьте ключ на мастер вручную. Готово? [y/N]: " OK
+                    [[ "$OK" =~ ^[yY] ]] || exit 1
+                }
+            fi
+        fi
+        # Проверяем что SSH теперь работает без пароля
+        echo ""
+        if ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o BatchMode=yes root@"${master}" true 2>/dev/null; then
+            echo "   ✔ SSH без пароля работает!"
+        else
+            echo "   ⚠ SSH без пароля НЕ работает — проверьте ключи"
+            read -rp "   Продолжить всё равно? [y/N]: " OK
+            [[ "$OK" =~ ^[yY] ]] || exit 1
+        fi
+    else
+        echo "   ✔ SSH на ${master} уже работает без пароля"
     fi
     # Бэкап локальных данных
     if findmnt -t fuse.sshfs -n "${DATA_DIR}" >/dev/null 2>&1; then
