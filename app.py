@@ -837,14 +837,26 @@ UPDATE_STATE_FILE = os.environ.get(
     "UPDATE_STATE_FILE", os.path.join(os.path.dirname(DB_PATH), "update-state.json"))
 
 
+_GIT_URL_CREDENTIALS = re.compile(r"\b((?:https?|ssh)://)[^\s/@]+@")
+
+
+def _git_redact(text):
+    """Не отдаёт в UI логины, пароли или токены, встроенные в URL remote."""
+    return _GIT_URL_CREDENTIALS.sub(r"\1", text or "")
+
+
 def _git_run(args, timeout=30):
-    """Запускает git команду в APP_DIR. Возвращает (rc, stdout, stderr)."""
+    """Неинтерактивный git: публичный HTTPS работает без токена и без диалогов."""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    env["SSH_ASKPASS_REQUIRE"] = "never"
     try:
-        cp = subprocess.run(["git"] + args, cwd=APP_DIR,
+        cp = subprocess.run(["git"] + args, cwd=APP_DIR, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=timeout)
-        return cp.returncode, cp.stdout.strip(), cp.stderr.strip()
+        return cp.returncode, _git_redact(cp.stdout.strip()), _git_redact(cp.stderr.strip())
     except Exception as e:  # noqa: BLE001
-        return -1, "", str(e)
+        return -1, "", _git_redact(str(e))
 
 
 def git_is_repo():
@@ -908,32 +920,88 @@ def git_status_info():
 
 
 def git_check_update():
-    """Проверяет, есть ли новые коммиты на remote. Возвращает dict."""
+    """Fetch без записи рабочего дерева + предпросмотр коммитов и diff."""
     if not git_is_repo():
         return {"available": False, "err": "не git-репозиторий"}
     rc, branch, _ = _git_run(["rev-parse", "--abbrev-ref", "HEAD"])
     if rc != 0 or branch in ("HEAD", "?"):
         return {"available": False, "err": "detached HEAD — обновление невозможно"}
-    # Fetch (только чтение из remote, не меняет рабочее дерево)
-    rc, _, err = _git_run(["fetch", "origin", "--quiet"], timeout=60)
+    rc, _, err = _git_run(["fetch", "origin", branch, "--quiet"], timeout=60)
     if rc != 0:
-        return {"available": False, "err": f"fetch не удался: {err[:100]}"}
-    # Сравниваем локальный и remote HEAD
+        return {"available": False, "err": f"fetch не удался: {err[:200]}"}
     rc, local, _ = _git_run(["rev-parse", "HEAD"])
     rc2, remote, _ = _git_run(["rev-parse", f"origin/{branch}"])
-    if rc != 0 or rc2 != 0:
+    if (rc != 0 or rc2 != 0 or not re.fullmatch(r"[0-9a-f]{40}", local or "")
+            or not re.fullmatch(r"[0-9a-f]{40}", remote or "")):
         return {"available": False, "err": "не удалось получить HEAD"}
     if local == remote:
         return {"available": False, "up_to_date": True, "commit": local[:8], "branch": branch}
-    # Получаем список новых коммитов
-    rc, log, _ = _git_run(["log", "--oneline", f"HEAD..origin/{branch}"])
-    commits = [l for l in log.split("\n") if l.strip()][:20]
+
+    # Автоматически обновляем только fast-forward; расхождение требует ручного разбора.
+    rc, counts, err = _git_run(["rev-list", "--left-right", "--count", f"{local}...{remote}"])
+    try:
+        ahead, behind = (int(x) for x in counts.split())
+    except (ValueError, TypeError):
+        return {"available": False, "err": f"не удалось сравнить ветки: {err[:160]}"}
+    if ahead:
+        return {"available": False, "err": "локальная и удалённая ветки разошлись; "
+                "автоматическое обновление заблокировано", "local": local[:8],
+                "remote": remote[:8], "branch": branch, "commits_ahead": ahead,
+                "commits_behind": behind}
+
+    # Старый строковый список сохраняем для совместимости API, UI использует commit_details.
+    rc, log, err = _git_run([
+        "log", "--format=%H%x1f%h%x1f%aI%x1f%s", f"{local}..{remote}"])
+    if rc != 0:
+        return {"available": False, "err": f"не удалось прочитать коммиты: {err[:160]}"}
+    commit_details = []
+    for line in log.splitlines():
+        parts = line.split("\x1f", 3)
+        if len(parts) == 4:
+            commit_details.append({"full": parts[0], "short": parts[1],
+                                   "date": parts[2], "subject": parts[3]})
+    if len(commit_details) != behind:
+        return {"available": False, "err": "не удалось корректно построить список коммитов"}
+
+    rc, raw_files, err = _git_run(["diff", "--name-status", "-z", local, remote])
+    if rc != 0:
+        return {"available": False, "err": f"не удалось построить список файлов: {err[:160]}"}
+    changed_files = []
+    parts = raw_files.split("\0")
+    pos = 0
+    while pos < len(parts) and parts[pos]:
+        status = parts[pos]
+        pos += 1
+        try:
+            if status[:1] in ("R", "C"):
+                old_path, path = parts[pos], parts[pos + 1]
+                pos += 2
+                changed_files.append({"status": status, "path": path, "old_path": old_path})
+            else:
+                path = parts[pos]
+                pos += 1
+                changed_files.append({"status": status, "path": path})
+        except IndexError:
+            return {"available": False, "err": "не удалось разобрать список изменённых файлов"}
+    rc, diffstat, err = _git_run(["diff", "--shortstat", local, remote])
+    if rc != 0:
+        return {"available": False, "err": f"не удалось получить diff: {err[:160]}"}
+    paths = [f["path"] for f in changed_files]
+    installer_files = [p for p in paths if p in ("install.sh", "cluster_enable.py")]
     return {
         "available": True,
         "local": local[:8], "remote": remote[:8], "remote_full": remote,
         "branch": branch,
-        "commits_behind": len(commits),
-        "commits": commits,
+        "commits_behind": behind,
+        "commits": [f"{c['short']} {c['subject']}" for c in commit_details[:50]],
+        "commit_details": commit_details[:50],
+        "commits_truncated": max(0, behind - 50),
+        "files": changed_files[:100],
+        "files_count": len(changed_files),
+        "files_truncated": max(0, len(changed_files) - 100),
+        "diffstat": diffstat,
+        "requirements_changed": "requirements.txt" in paths,
+        "installer_files": installer_files,
     }
 
 
@@ -4606,6 +4674,12 @@ def api_update_apply():
     info = git_check_update()
     if not info.get("available"):
         return jsonify(ok=False, err=info.get("err") or "новых коммитов нет"), 400
+    data = request.get_json(silent=True) or {}
+    requested = data.get("commit", "")
+    # Не позволяем применить более новый коммит, который появился уже после предпросмотра.
+    if requested and requested != info["remote_full"]:
+        return jsonify(ok=False, err="на remote появился другой коммит; обновите предпросмотр",
+                       preview_changed=True), 409
     ok, msg = git_apply_update_cluster(info["remote_full"])
     if ok:
         _trigger_restart(2)
@@ -5185,6 +5259,13 @@ main{--dashboard-accent:#0064e6}
 .device-detail-body{padding:15px 16px;background:var(--card);border-left:3px solid var(--dashboard-accent)}.device-detail-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 22px;margin:0}.device-detail-grid>div{min-width:0}.device-detail-grid dt{margin-bottom:3px;color:var(--muted);font-size:10.5px;font-weight:700;letter-spacing:.07em;text-transform:uppercase}.device-detail-grid dd{margin:0;overflow-wrap:anywhere}.detail-error{margin:14px 0 0;padding:10px 12px;background:var(--bad-bg);border-radius:6px;overflow-wrap:anywhere}
 .empty{line-height:1.6}.empty-icon{display:block;width:30px;height:30px;margin:0 auto 10px;color:var(--muted)}.empty h3{margin:0 0 5px;font-size:16px}.empty p{margin:0 0 14px}.addbox{margin-top:18px}.addbox>summary{min-height:24px}.addbox[open]>summary{color:var(--dashboard-accent)}
 @keyframes live-pulse{50%{opacity:.45}}@media (prefers-reduced-motion:reduce){.live-dot{animation:none}.device-detail-wrap,.expand-chevron,.devices-table tbody tr.device-row{transition:none}}
+.update-preview{margin-top:12px;padding:13px 14px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+.update-preview h4{margin:0 0 9px;font-size:14px}.update-preview-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.update-list{max-height:210px;margin:0;padding-left:20px;overflow:auto;font-size:12.5px;line-height:1.45}.update-list li{margin-bottom:7px;padding-left:2px;overflow-wrap:anywhere}
+.update-list code{font-size:11.5px}.update-file-status{display:inline-block;min-width:24px;font-weight:700;color:var(--dashboard-accent)}
+.update-warning{margin:10px 0 0;padding:9px 11px;border-radius:7px;background:var(--warn-bg);color:var(--warn);font-size:12.5px;line-height:1.5}
+.update-error{margin:10px 0 0;color:var(--bad);font-size:13px}.update-actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:12px}.update-actions .btn{min-height:44px}
+@media(max-width:820px){.update-preview-grid{grid-template-columns:1fr}}
 .settings-head{display:flex;align-items:center;justify-content:space-between;gap:20px;margin-bottom:18px}
 .settings-head h2{margin:0 0 4px;font-size:24px}.settings-head p{margin:0;color:var(--muted)}
 .settings-save{min-height:44px;flex:none}
@@ -5697,7 +5778,7 @@ document.getElementById('switchover-btn').onclick=function(){
 <div class="grid2"><div>
 <label class="chk"><input type="checkbox" name="auto_update" form="settings-form" {% if s.auto_update == '1' %}checked{% endif %}> Автоматически проверять и применять обновления</label>
 <label>Интервал проверки, часов (не меньше 1)</label><input type="number" name="update_check_interval_h" form="settings-form" value="{{ s.update_check_interval_h }}" min="1">
-<small>Primary последовательно обновляет все standby, проверяет их перезапуск и коммит, затем обновляет себя. Перед изменением кода каждый узел создаёт копию БД. После обновления доступен откат всего кластера.</small>
+<small>Primary последовательно обновляет все standby, проверяет их перезапуск и коммит, затем обновляет себя. Перед изменением кода каждый узел создаёт копию БД. После обновления доступен откат всего кластера.<br>Для публичного HTTPS-репозитория токен не нужен. Перед применением показываются коммиты и изменённые файлы.</small>
 </div><div id="gitinfo">
 <small class="muted">Загрузка информации о репозитории…</small>
 </div></div></div>
@@ -5802,63 +5883,85 @@ document.getElementById('switchover-btn').onclick=function(){
 })();
 </script>
 <script>
-// Git-обновление: AJAX-загрузка информации о репозитории
+// Git-обновление: неинтерактивная проверка и предпросмотр точного коммита
 (function(){
  var box=document.getElementById('gitinfo');
  if(!box)return;
- fetch('{{ url_for("api_update") }}',{credentials:'same-origin'})
-  .then(function(r){return r.json();})
-  .then(function(d){
-   var r=d.repo||{};
-   if(!r.is_repo){box.innerHTML='<small class="muted">Не git-репозиторий. Для автообновления:<br>'
-    +'<code>cd /opt/switch-monitor</code><br><code>git init && git remote add origin URL && git fetch</code></small>';return;}
-   var h='<small><b>Ветка:</b> '+esc(r.branch)+'<br><b>Коммит:</b> <code>'+esc(r.commit)+'</code>';
-   if(r.remote)h+='<br><b>Remote:</b> '+esc(r.remote);
-   if(r.dirty){h+='<br><span class="dn">⚠ локальные изменения: '+r.dirty_files.length+' файлов</span>';}
-   h+='</small>';
-   if(d.available){
-    h+='<p style="margin:8px 0"><b>Доступно обновление!</b> '+d.commits_behind+' коммитов:</p>';
-    h+='<ul style="margin:0 0 8px 18px;padding:0;font-size:12px;max-height:120px;overflow:auto">';
-    d.commits.forEach(function(c){h+='<li class="mono"><small>'+esc(c)+'</small></li>';});
-    h+='</ul>';
-    h+='<button type="button" class="btn primary" id="applyupdate">Обновить сейчас</button>';
-   } else if(d.up_to_date){
-    h+='<p style="margin:8px 0"><span class="pill up">актуально</span> коммит '+d.commit+'</p>';
-    h+='<button type="button" class="btn" id="checkupdate">Проверить снова</button>';
-   } else if(d.err){
-    h+='<p style="margin:8px 0" class="dn">'+esc(d.err)+'</p>';
-    h+='<button type="button" class="btn" id="checkupdate">Повторить</button>';
-   }
-   if(r.rollback&&r.rollback.available){
-    h+='<p style="margin:10px 0 0"><button type="button" class="btn danger" id="rollbackupdate">Откатить все узлы к '+esc(r.rollback.previous_short)+'</button></p>';
-   }
-   box.innerHTML=h;
-   var applyBtn=document.getElementById('applyupdate');
-   if(applyBtn)applyBtn.onclick=function(){
-    if(!confirm('Обновить все узлы кластера?\\n\\nСначала обновятся и перезапустятся standby, затем primary. Каждый узел создаст резервную копию БД. При ошибке standby primary не изменится.'))return;
-    applyBtn.disabled=true;applyBtn.textContent='обновляю…';
-    fetch('{{ url_for("api_update_apply") }}',{method:'POST',credentials:'same-origin'})
-     .then(function(r){return r.json();})
-     .then(function(d){
-       if(d.ok){alert(d.message+'\\n\\nСтраница перезагрузится через 10 сек.');
-         setTimeout(function(){location.reload();},10000);}
-       else{alert('Ошибка: '+(d.err||'неизвестно'));applyBtn.disabled=false;applyBtn.textContent='Обновить сейчас';}
-     }).catch(function(e){alert('Ошибка: '+e);applyBtn.disabled=false;applyBtn.textContent='Обновить сейчас';});
-   };
-   var rollbackBtn=document.getElementById('rollbackupdate');
-   if(rollbackBtn)rollbackBtn.onclick=function(){
-    if(!confirm('Откатить код всех узлов к предыдущему коммиту '+this.textContent.split(' ').pop()+'?\\n\\nКаждый узел создаст резервную копию БД. Сначала откатятся standby, затем primary.'))return;
-    rollbackBtn.disabled=true;rollbackBtn.textContent='откатываю…';
-    fetch('{{ url_for("api_update_rollback") }}',{method:'POST',credentials:'same-origin'})
-     .then(function(r){return r.json();})
-     .then(function(d){alert(d.ok?d.message:'Ошибка: '+(d.err||'неизвестно'));if(d.ok)setTimeout(function(){location.reload();},10000);else{rollbackBtn.disabled=false;rollbackBtn.textContent='Повторить откат';}})
-     .catch(function(e){alert('Ошибка: '+e);rollbackBtn.disabled=false;rollbackBtn.textContent='Повторить откат';});
-   };
-   var checkBtn=document.getElementById('checkupdate');
-   if(checkBtn)checkBtn.onclick=function(){box.innerHTML='<small class="muted">проверяю…</small>';
-     setTimeout(function(){location.reload();},500);};
-  }).catch(function(){box.innerHTML='<small class="dn">не удалось получить информацию</small>';});
  function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+ function bindCheck(){var b=document.getElementById('checkupdate');if(b)b.onclick=load;}
+ function load(){
+  box.innerHTML='<small class="muted">Проверяю репозиторий и готовлю предпросмотр…</small>';
+  fetch('{{ url_for("api_update") }}',{credentials:'same-origin',cache:'no-store'})
+   .then(function(r){return r.json();}).then(render)
+   .catch(function(e){box.innerHTML='<p class="update-error">Не удалось получить информацию: '+esc(e)+'</p>'
+    +'<button type="button" class="btn" id="checkupdate">Повторить</button>';bindCheck();});
+ }
+ function render(d){
+  var r=d.repo||{};
+  if(!r.is_repo){box.innerHTML='<small class="muted">Не git-репозиторий. Запустите установщик и укажите публичный HTTPS URL — токен не потребуется.</small>';return;}
+  var h='<small><b>Ветка:</b> '+esc(r.branch)+'<br><b>Текущий коммит:</b> <code>'+esc(r.commit)+'</code>';
+  if(r.remote)h+='<br><b>Репозиторий:</b> '+esc(r.remote);
+  h+='<br><span class="muted">Проверка не изменяет файлы и не запрашивает токен.</span>';
+  if(r.dirty)h+='<br><span class="dn">⚠ Локальные изменения: '+r.dirty_files.length+' файлов. Обновление заблокировано.</span>';
+  h+='</small>';
+  if(d.available){
+   var commits=d.commit_details||[],files=d.files||[];
+   h+='<div class="update-preview"><h4>Доступно обновление: '+esc(d.local)+' → '+esc(d.remote)+'</h4>'
+    +'<p style="margin:0 0 10px"><b>Новых коммитов:</b> '+d.commits_behind+' · <b>изменится файлов:</b> '+d.files_count+'</p>';
+   if(d.diffstat)h+='<p class="muted" style="margin:0 0 10px">'+esc(d.diffstat)+'</p>';
+   h+='<div class="update-preview-grid"><div><b>Что нового</b><ul class="update-list">';
+   commits.forEach(function(c){h+='<li><code>'+esc(c.short)+'</code> '+esc(c.subject)
+    +(c.date?'<br><small class="muted">'+esc(c.date.slice(0,10))+'</small>':'')+'</li>';});
+   h+='</ul>';
+   if(d.commits_truncated)h+='<small class="muted">Ещё коммитов: '+d.commits_truncated+'</small>';
+   h+='</div><div><b>Изменённые файлы</b><ul class="update-list">';
+   files.forEach(function(f){var label=f.old_path?esc(f.old_path)+' → '+esc(f.path):esc(f.path);
+    h+='<li><span class="update-file-status">'+esc(f.status)+'</span><code>'+label+'</code></li>';});
+   h+='</ul>';
+   if(d.files_truncated)h+='<small class="muted">Ещё файлов: '+d.files_truncated+'</small>';
+   h+='</div></div>';
+   if(d.requirements_changed)h+='<p class="update-warning">Изменится requirements.txt — перед перезапуском будут обновлены зависимости.</p>';
+   if(d.installer_files&&d.installer_files.length)h+='<p class="update-warning">Изменятся системные файлы: '+esc(d.installer_files.join(', '))
+    +'. После обновления повторно запустите install.sh, чтобы применить настройки systemd и root-помощника.</p>';
+   h+='<div class="update-actions"><button type="button" class="btn primary" id="applyupdate"'
+    +(r.dirty?' disabled title="Сначала разберите локальные изменения"':'')+'>Обновить до '+esc(d.remote)+'</button>'
+    +'<button type="button" class="btn" id="checkupdate">Проверить снова</button></div></div>';
+  }else if(d.up_to_date){
+   h+='<p style="margin:8px 0"><span class="pill up">актуально</span> коммит '+esc(d.commit)+'</p>'
+    +'<button type="button" class="btn" id="checkupdate">Проверить снова</button>';
+  }else if(d.err){
+   h+='<p class="update-error">'+esc(d.err)+'</p>';
+   if(/terminal prompts disabled|authentication|could not read|access denied/i.test(d.err))h+='<small class="muted">Для публичного GitHub проверьте HTTPS URL и доступ к сети. Приложение не запрашивает и не сохраняет токен.</small>';
+   h+='<div class="update-actions"><button type="button" class="btn" id="checkupdate">Повторить</button></div>';
+  }
+  if(r.rollback&&r.rollback.available)h+='<p style="margin:10px 0 0"><button type="button" class="btn danger" id="rollbackupdate">Откатить все узлы к '+esc(r.rollback.previous_short)+'</button></p>';
+  box.innerHTML=h;
+  var applyBtn=document.getElementById('applyupdate');
+  if(applyBtn)applyBtn.onclick=function(){
+   if(!confirm('Применить показанный коммит '+d.remote+' ко всем узлам?\\n\\nИзменится файлов: '+d.files_count
+    +'. Сначала обновятся standby, затем primary. Каждый узел создаст резервную копию БД.'))return;
+   applyBtn.disabled=true;applyBtn.textContent='обновляю…';
+   fetch('{{ url_for("api_update_apply") }}',{method:'POST',credentials:'same-origin',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({commit:d.remote_full})})
+    .then(function(r){return r.json();}).then(function(result){
+     if(result.ok){alert(result.message+'\\n\\nСтраница перезагрузится через 10 сек.');setTimeout(function(){location.reload();},10000);return;}
+     alert('Ошибка: '+(result.err||'неизвестно'));
+     if(result.preview_changed){load();return;}
+     applyBtn.disabled=false;applyBtn.textContent='Обновить до '+d.remote;
+    }).catch(function(e){alert('Ошибка: '+e);applyBtn.disabled=false;applyBtn.textContent='Обновить до '+d.remote;});
+  };
+  var rollbackBtn=document.getElementById('rollbackupdate');
+  if(rollbackBtn)rollbackBtn.onclick=function(){
+   if(!confirm('Откатить код всех узлов к предыдущему коммиту '+this.textContent.split(' ').pop()+'?\\n\\nКаждый узел создаст резервную копию БД. Сначала откатятся standby, затем primary.'))return;
+   rollbackBtn.disabled=true;rollbackBtn.textContent='откатываю…';
+   fetch('{{ url_for("api_update_rollback") }}',{method:'POST',credentials:'same-origin'})
+    .then(function(r){return r.json();})
+    .then(function(result){alert(result.ok?result.message:'Ошибка: '+(result.err||'неизвестно'));if(result.ok)setTimeout(function(){location.reload();},10000);else{rollbackBtn.disabled=false;rollbackBtn.textContent='Повторить откат';}})
+    .catch(function(e){alert('Ошибка: '+e);rollbackBtn.disabled=false;rollbackBtn.textContent='Повторить откат';});
+  };
+  bindCheck();
+ }
+ load();
 })();
 </script>
 {% endblock %}""",

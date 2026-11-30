@@ -199,9 +199,11 @@ sudo bash install.sh slave IP_PRIMARY 8080
 
 ## Обновление и откат
 
-При установке укажите URL Git-репозитория и ветку `main`. После этого в разделе настроек доступны проверка обновлений, применение конкретного коммита и откат.
+При установке укажите URL Git-репозитория и ветку `main`; по умолчанию предлагается публичный HTTPS-адрес `https://github.com/lukomsky85/switch-monitor.git`. **Для публичного репозитория токен не нужен.** Git-запросы выполняются неинтерактивно: приложение не запрашивает и не сохраняет учётные данные, а при ошибке доступа показывает сообщение вместо зависания. Для приватного репозитория заранее настройте неинтерактивный SSH-доступ.
 
-Перед изменением кода приложение создаёт резервную копию и проверяет отсутствие незакоммиченных локальных изменений. В HA-режиме сначала обновляется и перезапускается standby, затем primary; недоступный или неподтвердивший обновление standby останавливает операцию.
+Перед применением в разделе **Настройки → Система** отображаются текущий и целевой коммиты, список новых коммитов, изменённые и переименованные файлы, сводка `git diff`, а также предупреждения об обновлении зависимостей и повторном запуске установщика. Повторная проверка не перезагружает страницу. Применяется именно показанный коммит: если remote успел измениться, приложение потребует обновить предпросмотр.
+
+Перед изменением кода приложение создаёт резервную копию и проверяет отсутствие незакоммиченных локальных изменений. Разрешён только fast-forward; расхождение локальной и удалённой веток блокирует операцию. В HA-режиме сначала обновляется и перезапускается standby, затем primary; недоступный или неподтвердивший обновление standby останавливает операцию.
 
 Перед рабочим обновлением рекомендуется дополнительно скачать свежую резервную копию через страницу «Резервные копии».
 
@@ -261,6 +263,8 @@ The dashboard includes a 24-hour outage filter that keeps recovered devices in t
 The responsive device directory includes filters, separator-insensitive MAC search, numeric IPv4 sorting, vendor and MikroTik metadata, safe editing, CSV import and compact mobile cards. Search results keep their padding aligned on desktop while wide tables scroll locally on smaller screens.
 
 For production deployments, Switch Monitor includes a Gunicorn configuration and a systemd installer. Its optional active-passive HA mode uses keepalived/VRRP, a local SQLite database on each node and authenticated HTTP(S) snapshot replication — no shared NFS or sshfs database is required. Cluster-aware Git updates and rollback, readiness checks, standby read-only mode and controlled switchover help keep the monitoring service manageable and resilient.
+
+Public HTTPS updates require no token and run without interactive Git prompts. Before applying an update, the dashboard previews the exact target commit, commit messages, changed files and diff summary, with dependency and installer warnings. Diverged branches are blocked instead of being merged automatically.
 
 A single node can become the cluster primary from **Settings → Cluster**. The setup form accepts a free VIP, prefix length, network interface and optional standby IP. A root-owned helper registered by the installer performs the system changes; the web application only submits a validated JSON request and never receives the generated cluster secrets. Existing installations must rerun the updated installer once in `single` mode with their current port to register this helper before the button becomes available.
 

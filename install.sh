@@ -173,9 +173,11 @@ __pycache__/
 monitor.db
 EOF
 
+DEFAULT_GIT_URL="https://github.com/lukomsky85/switch-monitor.git"
 GIT_URL=""
 if [[ -z "${GIT_REPO_URL:-}" ]]; then
-    read -rp "URL git-репозитория для автообновления (пусто — пропустить): " GIT_URL
+    read -rp "URL git-репозитория [${DEFAULT_GIT_URL}; пусто — использовать его]: " GIT_URL
+    GIT_URL="${GIT_URL:-${DEFAULT_GIT_URL}}"
 else
     GIT_URL="${GIT_REPO_URL}"
 fi
@@ -193,10 +195,17 @@ if [[ -n "$GIT_URL" ]]; then
         read -rp "Ветка [main]: " GIT_BR
         GIT_BR="${GIT_BR:-main}"
     fi
-    git fetch origin "$GIT_BR" 2>&1 | head -5 || echo "  (fetch не удался — можно повторить позже)"
+    # Публичный HTTPS-репозиторий не требует токена; интерактивные запросы отключены.
+    GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never SSH_ASKPASS_REQUIRE=never \
+        git fetch origin "$GIT_BR" 2>&1 | head -5 || echo "  (fetch не удался — можно повторить позже)"
     if ! git rev-parse HEAD >/dev/null 2>&1; then
-        git add -A
-        git -c user.email="install@$(hostname)" -c user.name="install" commit -q -m "initial install"
+        if git rev-parse --verify "origin/${GIT_BR}^{commit}" >/dev/null 2>&1; then
+            # HEAD сразу совпадает с remote: первое обновление будет чистым fast-forward.
+            git checkout -q -B "$GIT_BR" --track "origin/$GIT_BR"
+        else
+            git add -A
+            git -c user.email="install@$(hostname)" -c user.name="install" commit -q -m "initial install"
+        fi
     fi
     cd "${SRC_DIR}"
     echo "✔ Git настроен: ${GIT_URL}, ветка ${GIT_BR}"
