@@ -24,6 +24,9 @@ KEEPALIVED_DIR="/etc/keepalived"
 KEEPALIVED_CONF="${KEEPALIVED_DIR}/keepalived.conf"
 NOTIFY_SCRIPT="${KEEPALIVED_DIR}/switch-monitor-notify.sh"
 CHECK_SCRIPT="${KEEPALIVED_DIR}/switch-monitor-check.sh"
+CLUSTER_HELPER="/usr/local/sbin/switch-monitor-cluster-enable"
+CLUSTER_ENABLE_UNIT="/etc/systemd/system/switch-monitor-cluster-enable.service"
+CLUSTER_ENABLE_PATH="/etc/systemd/system/switch-monitor-cluster.path"
 NEW_CLUSTER_SECRET=""
 NEW_VRRP_PASS=""
 
@@ -112,7 +115,9 @@ fi
 
 if [[ "$MODE" == "uninstall" ]]; then
     systemctl disable --now "${APP_NAME}" 2>/dev/null || true
-    rm -f "${UNIT_FILE}"
+    systemctl disable --now "${APP_NAME}-cluster.path" 2>/dev/null || true
+    systemctl stop "${APP_NAME}-cluster-enable.service" 2>/dev/null || true
+    rm -f "${UNIT_FILE}" "${CLUSTER_ENABLE_UNIT}" "${CLUSTER_ENABLE_PATH}" "${CLUSTER_HELPER}"
     systemctl daemon-reload
     rm -rf "${APP_DIR}"
     echo "Служба и программа удалены."
@@ -121,7 +126,7 @@ if [[ "$MODE" == "uninstall" ]]; then
     exit 0
 fi
 
-for f in app.py gunicorn.conf.py requirements.txt; do
+for f in app.py gunicorn.conf.py requirements.txt cluster_enable.py; do
     [[ -f "${SRC_DIR}/${f}" ]] || { echo "Не найден ${SRC_DIR}/${f}" >&2; exit 1; }
 done
 
@@ -155,6 +160,8 @@ echo "==> Копирование программы в ${APP_DIR}"
 install -m 0644 "${SRC_DIR}/app.py" "${APP_DIR}/app.py"
 install -m 0644 "${SRC_DIR}/gunicorn.conf.py" "${APP_DIR}/gunicorn.conf.py"
 install -m 0644 "${SRC_DIR}/requirements.txt" "${APP_DIR}/requirements.txt"
+# Root-помощник находится вне APP_DIR: веб-пользователь не может изменить его код.
+install -m 0755 "${SRC_DIR}/cluster_enable.py" "${CLUSTER_HELPER}"
 
 cat > "${APP_DIR}/.gitignore" <<EOF
 venv/
@@ -437,7 +444,34 @@ CapabilityBoundingSet=CAP_NET_RAW CAP_NET_BIND_SERVICE
 WantedBy=multi-user.target
 EOF
 
+# Веб-приложение создаёт только JSON-request. Root-служба запускается через path-unit.
+cat > "${CLUSTER_ENABLE_UNIT}" <<EOF
+[Unit]
+Description=Switch Monitor one-click primary cluster setup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${CLUSTER_HELPER}
+TimeoutStartSec=900
+EOF
+
+cat > "${CLUSTER_ENABLE_PATH}" <<EOF
+[Unit]
+Description=Watch for Switch Monitor cluster setup requests
+
+[Path]
+PathExists=${DATA_DIR}/cluster-enable.request
+Unit=${APP_NAME}-cluster-enable.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+rm -f "${DATA_DIR}/cluster-enable.request"
 systemctl daemon-reload
+systemctl enable --now "${APP_NAME}-cluster.path" >/dev/null
 systemctl enable "${APP_NAME}" >/dev/null
 systemctl restart "${APP_NAME}"
 sleep 2

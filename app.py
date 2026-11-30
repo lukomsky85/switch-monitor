@@ -21,6 +21,7 @@ import signal
 import socket
 import ssl
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -129,6 +130,14 @@ CLUSTER_ROLE_FILE = os.environ.get(
     "CLUSTER_ROLE_FILE", os.path.join(os.path.dirname(DB_PATH), "cluster-role"))
 CLUSTER_SWITCHOVER_FILE = os.environ.get(
     "CLUSTER_SWITCHOVER_FILE", os.path.join(os.path.dirname(DB_PATH), "cluster-switchover"))
+CLUSTER_ENABLE_REQUEST = os.environ.get(
+    "CLUSTER_ENABLE_REQUEST", os.path.join(os.path.dirname(DB_PATH), "cluster-enable.request"))
+CLUSTER_ENABLE_STATUS = os.environ.get(
+    "CLUSTER_ENABLE_STATUS", os.path.join(os.path.dirname(DB_PATH), "cluster-enable-status.json"))
+CLUSTER_ENABLE_HELPER = os.environ.get(
+    "CLUSTER_ENABLE_HELPER", "/usr/local/sbin/switch-monitor-cluster-enable")
+CLUSTER_ENABLE_PATH_UNIT = os.environ.get(
+    "CLUSTER_ENABLE_PATH_UNIT", "/etc/systemd/system/switch-monitor-cluster.path")
 CLUSTER_REPLICATION_INTERVAL = max(5, int(os.environ.get("CLUSTER_REPLICATION_INTERVAL", "30")))
 CLUSTER_REPLICATION_TIMEOUT = max(5, int(os.environ.get("CLUSTER_REPLICATION_TIMEOUT", "60")))
 CLUSTER_REPLICATION_STALE_AFTER = max(30, int(os.environ.get(
@@ -153,6 +162,7 @@ _cluster_replication = {
 }
 _cluster_switchover_lock = threading.Lock()
 _cluster_switchover_in_progress = False
+_cluster_enable_lock = threading.Lock()
 MONITOR_WAKE = threading.Event()
 
 HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.\-]*[A-Za-z0-9])?$")
@@ -4252,6 +4262,129 @@ def api_traps():
     )
 
 
+def cluster_enable_available():
+    """Root-helper должен быть root-owned и не доступен веб-пользователю на запись."""
+    try:
+        st = os.stat(CLUSTER_ENABLE_HELPER)
+        return (stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_mode & 0o111
+                and not st.st_mode & 0o022 and os.path.isfile(CLUSTER_ENABLE_PATH_UNIT))
+    except OSError:
+        return False
+
+
+def cluster_enable_status():
+    out = {"state": "idle", "message": "", "updated": "",
+           "available": cluster_enable_available(), "restarting": False}
+    try:
+        with open(CLUSTER_ENABLE_STATUS, encoding="utf-8") as f:
+            data = json.loads(f.read(32768))
+        if isinstance(data, dict):
+            for key in ("state", "message", "updated", "vip", "prefix", "restarting"):
+                if key in data:
+                    out[key] = data[key]
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        out.update(state="error", message="Не удалось прочитать состояние включения кластера")
+    if os.path.lexists(CLUSTER_ENABLE_REQUEST) and out["state"] != "running":
+        out.update(state="queued", message="Запрос передан системной службе")
+    return out
+
+
+def _cluster_enable_status_write(state, message):
+    directory = os.path.dirname(CLUSTER_ENABLE_STATUS)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".cluster-enable-status-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"state": state, "message": message, "updated": now()}, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CLUSTER_ENABLE_STATUS)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _cluster_enable_params(data):
+    if not isinstance(data, dict):
+        raise ValueError("передайте параметры в JSON")
+    try:
+        vip_addr = ipaddress.IPv4Address(str(data.get("vip", "")).strip())
+    except ipaddress.AddressValueError as exc:
+        raise ValueError("укажите корректный IPv4-адрес VIP") from exc
+    if vip_addr.is_unspecified or vip_addr.is_loopback or vip_addr.is_multicast:
+        raise ValueError("VIP должен быть unicast-адресом локальной сети")
+    try:
+        prefix = int(data.get("prefix", 24))
+        router_id = int(data.get("router_id", 51))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("маска и VRID должны быть числами") from exc
+    if not 1 <= prefix <= 32:
+        raise ValueError("маска должна быть в диапазоне 1–32")
+    if not 1 <= router_id <= 255:
+        raise ValueError("VRID должен быть в диапазоне 1–255")
+    iface = str(data.get("interface", "")).strip()
+    if iface and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,32}", iface):
+        raise ValueError("некорректное имя сетевого интерфейса")
+    peer = str(data.get("peer_ip", "")).strip()
+    if peer:
+        try:
+            peer_addr = ipaddress.IPv4Address(peer)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError("укажите корректный IPv4-адрес standby") from exc
+        if peer_addr == vip_addr:
+            raise ValueError("IP standby не должен совпадать с VIP")
+        peer = str(peer_addr)
+    return {"vip": str(vip_addr), "prefix": prefix, "router_id": router_id,
+            "interface": iface, "peer_ip": peer}
+
+
+@app.route("/api/cluster/enable/status")
+@auth
+def api_cluster_enable_status():
+    return jsonify(ok=True, **cluster_enable_status())
+
+
+@app.route("/api/cluster/enable", methods=["POST"])
+@auth
+def api_cluster_enable():
+    if CLUSTER_ENABLED:
+        return jsonify(ok=False, err="кластер уже включён"), 409
+    if not cluster_enable_available():
+        return jsonify(ok=False, err="Системный помощник не установлен. Один раз обновите установку новым install.sh, затем повторите включение."), 503
+    if not _cluster_enable_lock.acquire(blocking=False):
+        return jsonify(ok=False, err="другой запрос на включение уже обрабатывается"), 409
+    try:
+        state = cluster_enable_status()
+        if state.get("state") == "running" or os.path.lexists(CLUSTER_ENABLE_REQUEST):
+            return jsonify(ok=False, err="включение кластера уже выполняется"), 409
+        try:
+            data = request.get_json(silent=True)
+            if data is None:
+                data = request.form.to_dict()
+            params = _cluster_enable_params(data)
+        except ValueError as exc:
+            return jsonify(ok=False, err=str(exc)), 400
+        _cluster_enable_status_write("queued", "Запрос передан системной службе")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(CLUSTER_ENABLE_REQUEST, flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(params, f, ensure_ascii=False)
+        except Exception:
+            _cluster_enable_status_write("error", "Не удалось создать запрос на включение кластера")
+            raise
+        return jsonify(ok=True, message="Настройка кластера запущена",
+                       status=cluster_enable_status()), 202
+    except OSError as exc:
+        return jsonify(ok=False, err="не удалось передать запрос системной службе: " + str(exc)), 500
+    finally:
+        _cluster_enable_lock.release()
+
+
 @app.route("/api/cluster/peer")
 @cluster_auth
 def api_cluster_peer():
@@ -4566,6 +4699,7 @@ def settings():
                            trap_stats=TRAP_STATS, trap_port=SNMP_TRAP_PORT,
                            cluster_nodes=cluster_status(), cluster_am_primary=cluster_am_i_primary(),
                            cluster_node_id=CLUSTER_NODE_ID, cluster_enabled=CLUSTER_ENABLED,
+                           cluster_enable=cluster_enable_status(),
                            cluster_replication=cluster_replication_status(),
                            cluster_replication_interval=CLUSTER_REPLICATION_INTERVAL,
                            cluster_replication_stale_after=CLUSTER_REPLICATION_STALE_AFTER,
@@ -5040,6 +5174,10 @@ main{--dashboard-accent:#0064e6}
 .settings-content{min-width:0}.settings-panel[hidden]{display:none}
 .settings-section-head{margin:0 0 16px}.settings-section-head h2{margin:0 0 4px;font-size:20px}.settings-section-head p{margin:0;color:var(--muted)}
 .settings-panel .card:last-child{margin-bottom:0}
+.cluster-enable-actions{margin:16px 0 4px}.cluster-enable-actions .btn{min-height:44px}.cluster-enable-actions p{margin:8px 0 0;line-height:1.5}
+.cluster-enable-form{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}.cluster-enable-form .row2{gap:12px}.cluster-enable-form label{margin-top:10px}
+.cluster-enable-buttons{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}.cluster-enable-buttons .btn{min-height:44px}
+.cluster-enable-status{margin:12px 0 0;padding:10px 12px;border-radius:7px;background:var(--info-bg);color:var(--info);line-height:1.5}.cluster-enable-status.error{background:var(--bad-bg);color:var(--bad)}
 td.cl{white-space:normal;min-width:260px}.cli{padding:2px 0;line-height:1.35}.cli.off{opacity:.72}.cli .mv{color:var(--warn)}
 details.wasd{margin-top:4px}details.wasd summary{cursor:pointer;color:var(--muted);font-size:12.5px}.cli b{margin:0 4px}
 .hid{display:none}.upl{margin-top:10px}.upl .btn{font-size:13px}.diagc{margin:0 0 12px}.diagc td{white-space:normal;vertical-align:top}.dg-ok{color:var(--ok)}.dg-er{color:var(--bad)}
@@ -5422,6 +5560,55 @@ render();stamp();
 {% if not cluster_enabled %}<span class="pill unknown">SINGLE</span>
 {% elif cluster_am_primary %}<span class="pill up">PRIMARY</span>
 {% else %}<span class="pill unknown">STANDBY / READ-ONLY</span>{% endif %}</p>
+{% if not cluster_enabled %}
+<div class="cluster-enable-actions">
+<button type="button" class="btn primary" id="cluster-enable-open" aria-expanded="false" aria-controls="cluster-enable-form">{{ icon('router') }} Перейти в режим кластера</button>
+<p><small class="muted">Текущий сервер станет primary. Потребуется свободный VIP; после настройки можно подключить standby.</small></p>
+</div>
+<div class="cluster-enable-form" id="cluster-enable-form"{% if cluster_enable.state not in ('queued','running') %} hidden{% endif %}>
+<div class="row2"><div><label for="cluster-vip">VIP кластера *</label><input id="cluster-vip" inputmode="decimal" placeholder="192.168.10.100" autocomplete="off"></div>
+<div><label for="cluster-prefix">Маска, бит</label><input id="cluster-prefix" type="number" min="1" max="32" value="24"></div></div>
+<div class="row2"><div><label for="cluster-interface">Сетевой интерфейс</label><input id="cluster-interface" placeholder="автоматически" autocomplete="off"></div>
+<div><label for="cluster-peer">IP standby-узла</label><input id="cluster-peer" inputmode="decimal" placeholder="можно указать позже" autocomplete="off"></div></div>
+<input id="cluster-vrid" type="hidden" value="51">
+<small class="muted">Секреты будут созданы или взяты из <code>/etc/switch-monitor.env</code> и не появятся в браузере. Служба перезапустится автоматически.</small>
+<div class="cluster-enable-buttons"><button type="button" class="btn primary" id="cluster-enable-submit"{% if not cluster_enable.available %} disabled{% endif %}>{{ icon('save') }} Включить primary</button>
+<button type="button" class="btn" id="cluster-enable-cancel">Отмена</button></div>
+<p class="cluster-enable-status" id="cluster-enable-status" role="status" aria-live="polite" hidden></p>
+{% if not cluster_enable.available %}<p class="dn"><small>Для активации кнопки один раз обновите установку новым <code>install.sh</code>: он установит защищённый системный помощник.</small></p>{% endif %}
+</div>
+<script>
+(function(){
+var openBtn=document.getElementById('cluster-enable-open'),panel=document.getElementById('cluster-enable-form');
+var submit=document.getElementById('cluster-enable-submit'),cancel=document.getElementById('cluster-enable-cancel');
+var statusEl=document.getElementById('cluster-enable-status'),available={{ cluster_enable.available|tojson }},busy=false;
+var enableUrl={{ url_for('api_cluster_enable')|tojson }},statusUrl={{ url_for('api_cluster_enable_status')|tojson }};
+function showStatus(text,error){statusEl.textContent=text;statusEl.hidden=!text;statusEl.classList.toggle('error',!!error);}
+function setBusy(on){busy=on;submit.disabled=on||!available;openBtn.disabled=on;cancel.disabled=on;panel.querySelectorAll('input').forEach(function(el){el.disabled=on;});}
+function poll(attempt){
+ if(attempt>150){showStatus('Операция выполняется слишком долго. Проверьте состояние служб и повторите запрос.',true);setBusy(false);return;}
+ fetch(statusUrl,{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+  showStatus(d.message||'Настройка продолжается…',d.state==='error');
+  if(d.state==='error'){setBusy(false);return;}
+  if(d.state==='success'){showStatus((d.message||'Кластер включён.')+' Страница обновится автоматически.');setTimeout(function(){location.reload();},8000);return;}
+  setTimeout(function(){poll(attempt+1);},2000);
+ }).catch(function(){showStatus('Служба перезапускается. Жду восстановления соединения…');setTimeout(function(){poll(attempt+1);},2000);});
+}
+openBtn.addEventListener('click',function(){panel.hidden=false;openBtn.setAttribute('aria-expanded','true');document.getElementById('cluster-vip').focus();});
+cancel.addEventListener('click',function(){if(busy)return;panel.hidden=true;openBtn.setAttribute('aria-expanded','false');openBtn.focus();});
+submit.addEventListener('click',function(){
+ var payload={vip:document.getElementById('cluster-vip').value,prefix:document.getElementById('cluster-prefix').value,
+  interface:document.getElementById('cluster-interface').value,peer_ip:document.getElementById('cluster-peer').value,
+  router_id:document.getElementById('cluster-vrid').value};
+ setBusy(true);showStatus('Передаю параметры системной службе…');
+ fetch(enableUrl,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
+ .then(function(r){return r.json();}).then(function(d){if(!d.ok)throw new Error(d.err||'запрос отклонён');showStatus(d.message);poll(0);})
+ .catch(function(e){showStatus(e.message||String(e),true);setBusy(false);});
+});
+{% if cluster_enable.state in ('queued','running') %}panel.hidden=false;openBtn.setAttribute('aria-expanded','true');setBusy(true);showStatus({{ cluster_enable.message|tojson }});poll(0);{% endif %}
+})();
+</script>
+{% endif %}
 {% if cluster_enabled %}<p><b>Узлов в кластере:</b> {{ cluster_nodes|length }}</p>{% endif %}
 {% if cluster_enabled and cluster_am_primary %}
 <div style="margin-top:8px"><button type="button" class="btn" id="switchover-btn">{{ icon('repeat') }} Переключить primary и VIP</button></div>
@@ -5441,8 +5628,8 @@ document.getElementById('switchover-btn').onclick=function(){
 </div><div>
 <small><b>Как настроить кластер:</b></small>
 <ul style="margin:6px 0 0 18px;padding:0;font-size:13px">
-<li>На первом сервере: <code>sudo bash install.sh master</code>; на резервном: <code>sudo bash install.sh slave IP_МАСТЕРА</code></li>
-<li>На обоих узлах должны совпадать <code>CLUSTER_SECRET</code>, логин и пароль веб-интерфейса</li>
+<li>На первом сервере используйте кнопку «Перейти в режим кластера» или выполните <code>sudo bash install.sh master</code>; на резервном: <code>sudo bash install.sh slave IP_МАСТЕРА</code></li>
+<li>На обоих узлах должны совпадать <code>CLUSTER_SECRET</code>, логин и пароль веб-интерфейса; секреты primary хранятся в <code>/etc/switch-monitor.env</code> с доступом только для root</li>
 <li>Откройте между узлами TCP-порт приложения и VRRP (IP protocol 112), для доступа и traps используйте VIP</li>
 <li>Репликация — каждые {{ cluster_replication_interval }} сек; копия считается устаревшей после {{ cluster_replication_stale_after }} сек</li>
 <li>Плановый switchover отменяется без живого BACKUP, читаемой БД и свежей реплики; непосредственно перед ним выполняется принудительная синхронизация</li>
