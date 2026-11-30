@@ -23,7 +23,7 @@
 - **Без тяжёлой инфраструктуры.** Flask, SQLite и системные утилиты; отдельные PostgreSQL, Redis или Elasticsearch не нужны.
 - **Готово к production.** Gunicorn, systemd, проверки готовности, ограничение записи на standby и автоматическое обслуживание SQLite.
 - **Резервное копирование из коробки.** Автоматические и ручные gzip-копии, скачивание, восстановление и защитный снимок перед восстановлением.
-- **Два узла без общей сетевой БД.** Локальная SQLite на каждом сервере, HTTP(S)-репликация снимков и VIP через keepalived/VRRP.
+- **Два узла без общей сетевой БД.** Локальная SQLite на каждом сервере, HTTP(S)-репликация снимков и VIP через keepalived/VRRP. Одиночный узел можно перевести в primary через веб-интерфейс после одноразовой регистрации системного помощника.
 
 ## Возможности
 
@@ -44,6 +44,10 @@
 - Состояние портов, скорость, входящий и исходящий трафик.
 - Счётчики ошибок и отброшенных пакетов, предупреждения о превышении порогов.
 - История MAC-адресов на портах и поиск клиента по MAC, IP, имени или комментарию.
+- Адресная книга «Устройства» с фильтрами по IP и заполненности имени, поиском по MAC без разделителей, производителю, комментарию и данным MikroTik.
+- Сортировка устройств по имени, MAC, производителю, числовому IPv4 и дате обновления с сохранением выбранного порядка.
+- Копирование MAC, переход к поиску на свичах, безопасное редактирование специальных символов, ручное добавление, удаление и CSV-импорт.
+- На смартфоне список устройств превращается в карточки с кнопками 44×44 px; на широкой таблице используется локальная прокрутка без переполнения страницы.
 - Уведомления о новых устройствах и перемещении MAC между портами.
 - Обнаружение возможных петель по частым перемещениям MAC-адресов.
 - Интеграция с MikroTik API/API-SSL: сопоставление MAC с IP, DHCP-клиентами, именами и комментариями.
@@ -136,6 +140,34 @@ Switch Monitor использует схему **active-passive**:
 
 NFS и sshfs для общей SQLite-базы не используются: у каждого узла собственное локальное хранилище.
 
+### Переход одиночного узла в кластер через кнопку
+
+В разделе **«Настройки → Кластер»** доступна кнопка **«Перейти в режим кластера»**. Она открывает форму с параметрами:
+
+- свободный VIP в локальной сети;
+- маска VIP в битах, по умолчанию `24`;
+- сетевой интерфейс или автоматическое определение;
+- IP будущего standby-узла, который можно указать позже.
+
+После подтверждения приложение показывает состояние операции, а системная служба устанавливает или настраивает `keepalived`, создаёт VRRP-конфигурацию, включает primary-режим и перезапускает Switch Monitor. Секреты не возвращаются в браузер: `CLUSTER_SECRET` и `VRRP_PASS` создаются или повторно используются из `/etc/switch-monitor.env`.
+
+> **Для существующей установки требуется одноразовая регистрация помощника.** Обычное Git-обновление меняет приложение, но не создаёт root-службы. Скачайте актуальные `app.py`, `install.sh` и `cluster_enable.py` в один каталог и запустите установщик в одиночном режиме с текущим портом:
+>
+> ```bash
+> sudo bash install.sh single 8080
+> ```
+>
+> Если используется другой порт, укажите его вместо `8080`. Этот запуск обновляет файлы и регистрирует помощник, но сам не включает кластер. После перезапуска кнопка станет доступна.
+
+Безопасность включения обеспечивается отдельной схемой:
+
+- `cluster_enable.py` устанавливается как root-owned `/usr/local/sbin/switch-monitor-cluster-enable`;
+- веб-пользователь не может изменить код помощника или передать ему произвольную командную строку;
+- приложение создаёт только ограниченный JSON-запрос без секретов;
+- `switch-monitor-cluster.path` запускает одноразовую root-службу `switch-monitor-cluster-enable.service`;
+- VIP, маска, VRID, интерфейс и IP standby проверяются и приложением, и самим помощником;
+- кластерный режим приложения включается только после успешного запуска `keepalived`.
+
 ### Установка двух узлов
 
 На первом сервере:
@@ -155,6 +187,8 @@ sudo bash install.sh slave IP_PRIMARY 8080
 - TCP-порт приложения, по умолчанию `8080`;
 - VRRP — **IP protocol 112**, а не UDP/112;
 - одинаковые учётные данные веб-интерфейса на обоих узлах, чтобы вход через VIP не менялся после failover.
+
+При подключении standby к primary, настроенному кнопкой, параметры `CLUSTER_SECRET` и `VRRP_PASS` доступны администратору в `/etc/switch-monitor.env` на primary. Передавайте их только по защищённому каналу и не публикуйте в issues, скриншотах или журнале.
 
 Для мгновенных SNMP traps настраивайте отправку на VIP кластера. Изменения конфигурации выполняйте через VIP текущего primary.
 
@@ -187,7 +221,8 @@ sudo bash install.sh slave IP_PRIMARY 8080
 | `SNMP_TRAP_PORT` | `162` | UDP-порт приёма SNMP traps |
 | `CLUSTER_ENABLED` | `0` | Включение HA-режима |
 | `CLUSTER_PEERS` | пусто | URL соседних узлов через запятую |
-| `CLUSTER_SECRET` | пусто | Общий Bearer-секрет внутренних запросов кластера |
+| `CLUSTER_SECRET` | генерируется при настройке | Общий Bearer-секрет внутренних запросов кластера |
+| `VRRP_PASS` | генерируется при настройке кнопкой | Пароль VRRP; сохраняется только в root-only env-файле |
 | `CLUSTER_REPLICATION_INTERVAL` | `30` | Интервал репликации в секундах |
 
 Не публикуйте значения `WEB_PASS`, `SECRET_KEY`, `CLUSTER_SECRET`, SNMP community или токены Telegram в репозитории и скриншотах.
@@ -209,13 +244,18 @@ sudo bash install.sh slave IP_PRIMARY 8080
 - При reverse-proxy настройте HTTPS и корректно укажите `TRUSTED_HOSTS`.
 - Ограничьте доступ к SNMP и MikroTik API по сети и используйте отдельные учётные записи с минимально необходимыми правами.
 - Храните резервные копии вне сервера: они содержат конфигурацию мониторинга.
+- Не перемещайте `cluster_enable.py` в каталог, доступный веб-пользователю на запись, и не запускайте его через общие права `sudo`; штатный установщик использует root-owned helper и отдельный systemd path.
 - Текущая версия поддерживает SNMP v1/v2c; SNMPv3 пока не реализован.
 
 ## English overview
 
 **Switch Monitor** is a lightweight, self-hosted network switch and device monitoring dashboard built with Python, Flask and SQLite. It provides ICMP, TCP and SNMP v1/v2c checks, watched switch ports, traffic and error counters, MAC-address history, MikroTik integration, Telegram alerts and bot commands, uptime history, configuration export, compressed backups and safe restore.
 
+The responsive device directory includes filters, separator-insensitive MAC search, numeric IPv4 sorting, vendor and MikroTik metadata, safe editing, CSV import and compact mobile cards. Search results keep their padding aligned on desktop while wide tables scroll locally on smaller screens.
+
 For production deployments, Switch Monitor includes a Gunicorn configuration and a systemd installer. Its optional active-passive HA mode uses keepalived/VRRP, a local SQLite database on each node and authenticated HTTP(S) snapshot replication — no shared NFS or sshfs database is required. Cluster-aware Git updates and rollback, readiness checks, standby read-only mode and controlled switchover help keep the monitoring service manageable and resilient.
+
+A single node can become the cluster primary from **Settings → Cluster**. The setup form accepts a free VIP, prefix length, network interface and optional standby IP. A root-owned helper registered by the installer performs the system changes; the web application only submits a validated JSON request and never receives the generated cluster secrets. Existing installations must rerun the updated installer once in `single` mode with their current port to register this helper before the button becomes available.
 
 **Quick start:**
 
