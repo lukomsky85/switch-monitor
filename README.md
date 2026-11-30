@@ -15,6 +15,10 @@
 ![SNMP](https://img.shields.io/badge/SNMP-v1%20%2F%20v2c-2563EB)
 ![Telegram](https://img.shields.io/badge/Telegram-alerts%20%2F%20bot-26A5E4?logo=telegram&logoColor=white)
 
+![Главная панель Switch Monitor со списком коммутаторов, их состоянием и методами проверки](docs/images/dashboard.png)
+
+*Пример интерфейса с демонстрационными данными.*
+
 ## Почему Switch Monitor
 
 - **Всё необходимое в одной панели.** Доступность устройств, состояние портов, ошибки интерфейсов, клиенты, события, петли и история доступности.
