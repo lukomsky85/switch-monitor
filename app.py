@@ -4958,6 +4958,12 @@ tr.paused td:not(:last-child){opacity:.6}
 td.ip,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
 td .sub{font-size:12px;color:var(--muted);margin-top:2px}
 .tablecard{padding:0;overflow:hidden}
+.search-results .h{margin:0;padding:16px 18px 12px}
+.search-results table th,.search-results table td{padding:11px 14px}
+.search-results table th:first-child,.search-results table td:first-child{padding-left:18px}
+.search-results table th:last-child,.search-results table td:last-child{padding-right:18px}
+.search-results>.search-note{display:block;margin:0;padding:12px 18px 14px;line-height:1.5}
+@media (max-width:720px){.search-results .h{padding:14px 14px 10px}.search-results>.search-note{padding:12px 14px 14px}.search-results table th:first-child,.search-results table td:first-child{padding-left:14px}.search-results table th:last-child,.search-results table td:last-child{padding-right:14px}}
 .pill{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:999px;font-weight:600;font-size:12.5px}
 .pill.up{background:var(--ok-bg);color:var(--ok)}.pill.down{background:var(--bad-bg);color:var(--bad)}
 .pill.unknown,.pill.paused{background:var(--idle-bg);color:var(--muted)}
@@ -5686,7 +5692,7 @@ document.getElementById('switchover-btn').onclick=function(){
 </form></div>
 {% if err %}<p class="dn">Ошибка: {{ err }}</p>{% endif %}
 {% if q and not err %}
-<div class="card tablecard"><h3 class="h" style="margin-bottom:10px">Результаты ({{ results|length }})</h3>
+<div class="card tablecard search-results"><h3 class="h">Результаты ({{ results|length }})</h3>
 {% if results %}
 <div class="scroll"><table><thead><tr><th>Свич</th><th>Порт</th><th>MAC</th><th>Производитель</th><th>Клиент (IP · имя · комментарий)</th><th>VLAN</th><th>Сейчас</th><th>История</th></tr></thead><tbody>
 {% for r in results %}
@@ -5701,7 +5707,7 @@ document.getElementById('switchover-btn').onclick=function(){
 <td>{% if r.hist_cnt and r.hist_cnt > 1 %}<small class="muted">{{ r.hist_cnt }} записей<br>на {{ r.hist_sw }} свичах</small>{% else %}<span class="muted">—</span>{% endif %}</td>
 </tr>
 {% endfor %}</tbody></table></div>
-<small>Показано только АКТУАЛЬНОЕ местоположение каждого устройства. Колонка «История» — сколько записей в прошлом. Для полной истории используйте страницу «Устройства».</small>
+<small class="search-note">Показано только АКТУАЛЬНОЕ местоположение каждого устройства. Колонка «История» — сколько записей в прошлом. Для полной истории используйте страницу «Устройства».</small>
 {% else %}
 <div class="empty">Ничего не найдено. Проверьте написание или убедитесь, что история MAC включена в настройках.</div>
 {% endif %}
