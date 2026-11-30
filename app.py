@@ -4611,7 +4611,14 @@ def clients_page():
     rows = q("SELECT mac, ip, name, comment, iface, updated, mt_port FROM clients ORDER BY "
              "CASE WHEN name != '' THEN 0 ELSE 1 END, name, mac")
     total = len(rows)
-    return render_template("clients.html", clients=rows, total=total, icons=ICONS)
+    named = sum(1 for r in rows if r["name"])
+    stats = {
+        "all": total,
+        "with_ip": sum(1 for r in rows if r["ip"]),
+        "named": named,
+        "unnamed": total - named,
+    }
+    return render_template("clients.html", clients=rows, total=total, stats=stats, icons=ICONS)
 
 
 @app.route("/clients/add", methods=["POST"])
@@ -5036,6 +5043,28 @@ td .sub.dn{white-space:normal;max-width:340px;line-height:1.3}
 .spin{animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}@keyframes pulse{50%{opacity:.4}}
 @media (prefers-reduced-motion:reduce){.spin,.pill.down .ic{animation:none}}
+.clients-head{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin:2px 0 20px}
+.clients-head h1{margin:2px 0 0;font-size:30px;line-height:1.15;letter-spacing:-.025em}.clients-head p{margin:7px 0 0;color:var(--muted);font-size:14px;max-width:70ch}
+.clients-title{display:flex;align-items:center;gap:12px}.clients-total{display:inline-flex;align-items:center;justify-content:center;min-width:32px;height:28px;padding:0 9px;border-radius:999px;background:var(--idle-bg);color:var(--muted);font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
+.clients-actions{display:flex;gap:10px;flex-wrap:wrap}.clients-actions .btn{min-height:44px}
+.client-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:22px;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;box-shadow:var(--shadow)}
+.client-metric{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:82px;padding:14px 17px;border:0;border-right:1px solid var(--line);border-radius:0;background:var(--card);text-align:left;color:var(--text);transition:background-color .12s ease}
+.client-metric:last-child{border-right:0}.client-metric:hover{background:var(--idle-bg)}.client-metric.on{background:color-mix(in srgb,var(--dashboard-accent) 6%,var(--card));box-shadow:inset 0 -3px 0 var(--dashboard-accent)}
+.client-metric:focus-visible,.client-form-panel summary:focus-visible{z-index:1;outline:3px solid var(--dashboard-accent);outline-offset:-3px}.client-metric>span{display:flex;flex-direction:column;gap:3px;min-width:0}.client-metric b{font-weight:700}.client-metric small{font-size:11.5px;white-space:nowrap}.client-metric strong{font-size:28px;line-height:1;font-weight:750;font-variant-numeric:tabular-nums;letter-spacing:-.04em}
+.clients-directory{margin-bottom:18px}.clients-list-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:10px}.clients-list-head>div{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.clients-list-head h2{margin:0;font-size:19px}.clients-list-head #clients-visible{font-size:12.5px}
+.client-controls{display:flex;align-items:center;gap:10px;margin-bottom:12px}.client-controls .search-box{max-width:600px}.client-controls .btn{min-height:44px}
+.clients-card{box-shadow:none}.clients-card .scroll{overflow:visible}.clients-table{table-layout:auto}.clients-table th{background:var(--card);font-size:10.5px;letter-spacing:.08em}.clients-table th.cs{cursor:pointer;outline:none}.clients-table th.cs:hover{color:var(--text)}.clients-table th.cs:focus-visible{box-shadow:inset 0 0 0 2px var(--dashboard-accent);color:var(--dashboard-accent)}
+.clients-table .client-row{transition:background-color .12s ease}.clients-table .client-row:hover{background:var(--idle-bg)}.clients-table td{vertical-align:middle}.clients-table .client-identity{min-width:190px;max-width:310px;white-space:normal}.client-primary{font-weight:700;overflow-wrap:anywhere}.client-comment{margin-top:3px;color:var(--text);font-size:12.5px;line-height:1.45;overflow-wrap:anywhere}.client-source{margin-top:4px;color:var(--muted);font-size:11.5px;overflow-wrap:anywhere}
+.clients-table .client-mac,.clients-table .client-ip{white-space:nowrap}.clients-table .client-vendor{min-width:120px;max-width:210px;white-space:normal;color:var(--muted);font-size:12.5px}.clients-table .client-updated{color:var(--muted);font-size:11.5px;white-space:nowrap}.clients-table .client-actions{min-width:158px}.client-actions form{display:inline-flex}.client-actions .ib{width:34px;height:34px}
+.client-edit-panel{border-color:var(--dashboard-accent)}.client-edit-panel h3{flex-wrap:wrap}.client-form-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:16px}.client-form-actions .btn,.client-form-actions button{min-height:44px}
+.client-form-panel>summary{min-height:44px}.client-form-panel[open]>summary{padding-bottom:8px;color:var(--dashboard-accent)}.client-form-panel form{margin-top:8px}.client-form-panel input[type=file]{min-height:44px;padding:10px}.client-form-panel p{margin:12px 0 0}.client-form-panel small{line-height:1.65}
+@media (max-width:960px){.client-metric{padding:13px;min-height:76px}.client-metric small{display:none}.clients-card .scroll{overflow-x:auto}.clients-table{min-width:850px}}
+@media (max-width:720px){.clients-head{align-items:flex-start;flex-direction:column;gap:14px}.clients-head h1{font-size:27px}.clients-actions{width:100%}.clients-actions .btn{flex:1;justify-content:center}.client-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.client-metric{min-height:70px;border-bottom:1px solid var(--line)}.client-metric:nth-child(2){border-right:0}.client-metric:nth-child(n+3){border-bottom:0}.client-metric strong{font-size:25px}.clients-list-head{align-items:flex-start;flex-direction:column;gap:4px}.clients-list-head .update-state{text-align:left}.client-controls{flex-wrap:wrap}.client-controls .search-box{max-width:none;flex-basis:100%}.client-controls #clients-reset{margin-left:auto}
+.clients-card{background:transparent;border:0;box-shadow:none;overflow:visible}.clients-card .scroll{overflow:visible}.clients-table{min-width:0}.clients-table,.clients-table tbody{display:block}.clients-table thead{display:none}.clients-table tbody{display:grid;gap:12px}.clients-table tbody tr.client-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;width:100%;margin:0;padding:15px;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow)}
+.clients-table .client-row td{display:block;min-width:0;max-width:none;padding:0;border:0;white-space:normal}.clients-table .client-identity{grid-column:1/-1}.clients-table .client-mac{grid-column:1/-1;overflow-wrap:anywhere}.clients-table .client-vendor{text-align:right;font-size:12px}.clients-table .client-updated{grid-column:1/-1}.clients-table .client-actions{grid-column:1/-1;padding-top:10px!important;border-top:1px solid var(--line)!important}.clients-table .client-actions .acts{justify-content:flex-start;gap:8px}.clients-table .client-actions .ib{width:44px;height:44px}.clients-table .client-actions form{display:inline-flex}
+.client-row td[data-label]:before{content:attr(data-label);display:block;margin-bottom:3px;color:var(--muted);font:700 10px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:.07em;text-transform:uppercase}.clients-table tr:not(.client-row){display:block;background:var(--card);border:1px solid var(--line);border-radius:10px}.clients-table tr:not(.client-row) td{display:block;border:0;white-space:normal}}
+@media (max-width:390px){.clients-actions{flex-direction:column}.clients-actions .btn{width:100%}.client-metric{padding:12px}.client-metric b{font-size:12.5px}.client-metric strong{font-size:23px}}
+@media (prefers-reduced-motion:reduce){.client-metric,.clients-table .client-row{transition:none}}
 @media (max-width:960px){.status-filter{padding:14px;min-height:82px}.metric-hint{display:none}.device-detail-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.devices-card .scroll{overflow-x:auto}}
 @media (max-width:720px){.dashboard-head{align-items:flex-start;flex-direction:column;gap:14px}.dashboard-head h1{font-size:27px}.dashboard-actions{width:100%}.dashboard-actions .btn{flex:1;justify-content:center}.status-overview{grid-template-columns:repeat(2,minmax(0,1fr))}.status-filter{min-height:70px;border-bottom:1px solid var(--line)}.status-filter:nth-child(2){border-right:0}.status-filter:nth-child(n+3){border-bottom:0}.status-filter .n{font-size:25px}.devices-head{align-items:flex-start;flex-direction:column;gap:4px}.update-state{text-align:left}.device-controls{flex-wrap:wrap}.search-box{max-width:none;flex-basis:100%}.auto-refresh{margin-left:0}.device-controls #reset-filters{margin-left:auto}.devices-card{background:transparent;border:0;box-shadow:none;overflow:visible}.devices-card .scroll{overflow:visible}.devices-table,.devices-table tbody{display:block}.devices-table thead{display:none}.devices-table tbody tr.device-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 12px;width:100%;margin:0 0 12px;padding:13px 14px;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow)}.devices-table tbody tr.device-row.expanded{margin-bottom:0;border-radius:10px 10px 0 0}.devices-table .devices-table td,.devices-table td{padding:0;border:0;white-space:normal}.devices-table .cell-name{grid-column:1;grid-row:1;min-width:0}.devices-table .cell-ip{grid-column:1;grid-row:2;color:var(--muted);font-size:12.5px}.devices-table .cell-status{grid-column:2;grid-row:1/3;min-width:0;max-width:145px;align-self:start;text-align:right}.devices-table .cell-status .sub,.devices-table .cell-status .chip{display:none}.devices-table .cell-type,.devices-table .cell-check,.devices-table .cell-since{display:none}.devices-table .cell-actions{display:none;grid-column:1/-1;grid-row:3}.devices-table .device-row.expanded .cell-actions{display:block;padding-top:9px;border-top:1px solid var(--line)}.devices-table .cell-actions .acts{justify-content:flex-start;gap:8px}.devices-table .cell-actions .ib{width:44px;height:44px}.devices-table .nm{align-items:flex-start;gap:7px}.devices-table .nm .dev{margin-top:9px}.devices-table .nm .switch-name{min-height:40px;overflow-wrap:anywhere}.devices-table .nm small{display:block;margin:2px 0 0 25px}.devices-table tr.device-detail{display:block;width:100%;height:0;margin:0;visibility:hidden}.devices-table tr.device-detail.open{height:auto;margin-bottom:12px;visibility:visible;background:var(--card);border:1px solid var(--line);border-top:0;border-radius:0 0 10px 10px;box-shadow:var(--shadow)}.devices-table tr.device-detail>td,.devices-table tr.device-detail.open>td{display:block;padding:0 12px;border:0}.device-detail-body{padding:12px;border-left:0;border-top:1px solid var(--line)}.device-detail-grid{grid-template-columns:1fr;gap:11px}.device-detail-grid>div{display:grid;grid-template-columns:minmax(105px,38%) 1fr;gap:8px}.device-detail-grid dt{margin:0}.empty{background:var(--card);border:1px dashed var(--line);border-radius:10px;padding:28px 18px}.addbox{margin-top:12px}}
 @media (max-width:560px){.bt,.nav-t{display:none}nav a{padding:8px 10px}.settings-head{align-items:stretch;flex-direction:column;gap:12px}.settings-head h2{font-size:22px}.settings-save{width:100%;justify-content:center}.settings-tab{padding:9px 11px;font-size:13px}}
@@ -5705,75 +5734,124 @@ document.getElementById('switchover-btn').onclick=function(){
 {% endblock %}""",
 
 "clients.html": r"""{% extends "base.html" %}{% block body %}
-<div class="card"><h3 class="h">{{ icon('list') }}Устройства ({{ total }})</h3>
-<p class="muted" style="margin-top:0">Список всех известных устройств: MAC, IP, имя, комментарий.
-Часть данных приходит автоматически из MikroTik (ARP/DHCP), часть можно добавить или импортировать вручную.</p>
-<div class="toolbar2">
-<input id="cq" placeholder="Поиск: MAC, IP или имя…" oninput="filt(this.value)">
-<span class="grow"></span>
-<form method="post" action="{{ url_for('config_export') }}" style="display:inline">
-<button type="submit" class="btn" formaction="{{ url_for('clients_page') }}#import">{{ icon('upload') }} Импорт CSV</button>
-</form>
+<div class="clients-head">
+<div><div class="eyebrow">Адресная книга сети</div><div class="clients-title"><h1>Устройства</h1><span class="clients-total">{{ total }}</span></div>
+<p>MAC-адреса, IP, имена и комментарии клиентов. Данные MikroTik можно дополнять вручную.</p></div>
+<div class="clients-actions">
+<a class="btn" href="#import" data-client-panel="import">{{ icon('upload') }} Импорт CSV</a>
+<a class="btn primary" href="#addform" data-client-panel="addform">{{ icon('plus') }} Добавить устройство</a>
+</div></div>
+<div class="client-metrics" role="group" aria-label="Фильтр устройств">
+<button type="button" class="client-metric on" data-client-filter="all" aria-pressed="true"><span><b>Всего</b><small>вся адресная книга</small></span><strong>{{ stats.all }}</strong></button>
+<button type="button" class="client-metric" data-client-filter="with_ip" aria-pressed="false"><span><b>С IP-адресом</b><small>можно искать по IP</small></span><strong>{{ stats.with_ip }}</strong></button>
+<button type="button" class="client-metric" data-client-filter="named" aria-pressed="false"><span><b>С именем</b><small>заполнено название</small></span><strong>{{ stats.named }}</strong></button>
+<button type="button" class="client-metric" data-client-filter="unnamed" aria-pressed="false"><span><b>Без имени</b><small>требуют описания</small></span><strong>{{ stats.unnamed }}</strong></button>
 </div>
-<div class="scroll"><table id="ctab"><thead><tr><th>MAC</th><th>Производитель</th><th>IP</th><th>Имя</th><th>Комментарий</th><th>Обновлено</th><th></th></tr></thead><tbody>
-{% for c in clients %}
-<tr>
-<td class="mono">{{ c.mac }}</td>
-<td><small class="muted">{{ oui_lookup(c.mac) if oui_lookup(c.mac) else '—' }}</small></td>
-<td class="mono">{{ c.ip or '—' }}</td>
-<td>{{ c.name or '—' }}</td>
-<td>{{ c.comment or '—' }}</td>
-<td class="mono"><small>{{ c.updated or '—' }}</small></td>
-<td class="acts">
-<button type="button" class="ib" onclick="edit('{{ c.mac }}','{{ c.ip or '' }}','{{ c.name or '' }}','{{ c.comment or '' }}')" title="Изменить">{{ icon('refresh') }}</button>
-<form method="post" action="{{ url_for('clients_delete', mac=c.mac) }}" style="display:inline" onsubmit="return confirm('Удалить {{ c.mac }}?')">
-<button type="submit" class="ib danger" title="Удалить">{{ icon('trash') if 'trash' in icons else '✕' }}</button>
+<section class="clients-directory" aria-labelledby="clients-list-title">
+<div class="clients-list-head"><div><h2 id="clients-list-title">Каталог устройств</h2><span class="muted" id="clients-visible"></span></div>
+<span class="update-state" id="client-feedback" role="status" aria-live="polite">Нажмите на заголовок столбца для сортировки</span></div>
+<div class="client-controls">
+<label class="search-box" for="cq">{{ icon('search') }}<input type="search" id="cq" placeholder="Имя, MAC, IP, производитель или комментарий" autocomplete="off"></label>
+<button type="button" class="btn" id="clients-reset" hidden>Сбросить</button>
+</div>
+<div class="card tablecard clients-card" id="clients-card"><div class="scroll"><table id="ctab" class="clients-table">
+<thead><tr>
+<th class="cs" data-client-sort="name" tabindex="0" scope="col" aria-sort="ascending">Устройство<span class="arr"></span></th>
+<th class="cs" data-client-sort="mac" tabindex="0" scope="col" aria-sort="none">MAC-адрес<span class="arr"></span></th>
+<th class="cs" data-client-sort="vendor" tabindex="0" scope="col" aria-sort="none">Производитель<span class="arr"></span></th>
+<th class="cs" data-client-sort="ip" tabindex="0" scope="col" aria-sort="none">IP-адрес<span class="arr"></span></th>
+<th class="cs" data-client-sort="updated" tabindex="0" scope="col" aria-sort="none">Обновлено<span class="arr"></span></th>
+<th scope="col"><span class="sr-only">Действия</span></th></tr></thead>
+<tbody id="clients-body">
+{% for c in clients %}{% set vendor = oui_lookup(c.mac) %}
+<tr class="client-row" data-name="{{ c.name or '' }}" data-mac="{{ c.mac }}" data-ip="{{ c.ip or '' }}" data-vendor="{{ vendor or '' }}" data-updated="{{ c.updated or '' }}"
+ data-search="{{ c.mac }} {{ c.ip or '' }} {{ c.name or '' }} {{ c.comment or '' }} {{ vendor or '' }} {{ c.iface or '' }} {{ c.mt_port or '' }}">
+<td class="client-identity"><div class="client-primary">{{ c.name or 'Без имени' }}</div>
+{% if c.comment %}<div class="client-comment">{{ c.comment }}</div>{% endif %}
+{% if c.iface or c.mt_port %}<div class="client-source">MikroTik{% if c.iface %} · {{ c.iface }}{% endif %}{% if c.mt_port %} · порт {{ c.mt_port }}{% endif %}</div>{% endif %}</td>
+<td class="client-mac mono" data-label="MAC">{{ c.mac }}</td>
+<td class="client-vendor" data-label="Производитель">{{ vendor or '—' }}</td>
+<td class="client-ip mono" data-label="IP">{{ c.ip or '—' }}</td>
+<td class="client-updated" data-label="Обновлено"><span class="mono">{{ c.updated or '—' }}</span></td>
+<td class="client-actions"><div class="acts">
+<a class="ib" href="{{ url_for('search', q=c.mac) }}" title="Найти на свичах: {{ c.mac }}" aria-label="Найти {{ c.mac }} на свичах">{{ icon('search') }}</a>
+<button type="button" class="ib" data-copy-mac="{{ c.mac }}" title="Копировать MAC: {{ c.mac }}" aria-label="Копировать MAC {{ c.mac }}">{{ icon('copy') }}</button>
+<button type="button" class="ib" data-edit-client data-mac="{{ c.mac }}" data-ip="{{ c.ip or '' }}" data-name="{{ c.name or '' }}" data-comment="{{ c.comment or '' }}" title="Изменить: {{ c.name or c.mac }}" aria-label="Изменить устройство {{ c.name or c.mac }}">{{ icon('edit') }}</button>
+<form method="post" action="{{ url_for('clients_delete', mac=c.mac) }}" onsubmit="return confirm('Удалить {{ c.mac }}?')">
+<button type="submit" class="ib danger" title="Удалить: {{ c.mac }}" aria-label="Удалить устройство {{ c.mac }}">{{ icon('trash') }}</button>
 </form>
-</td>
-</tr>
-{% else %}
-<tr><td colspan="7" class="empty">Устройств пока нет — добавьте вручную или включите MikroTik в настройках</td></tr>
+</div></td></tr>
 {% endfor %}
-</tbody></table></div>
-</div>
+{% if not clients %}<tr data-clients-empty><td colspan="6" class="empty">{{ icon('list','empty-icon') }}<h3>Устройств пока нет</h3><p>Добавьте запись вручную, импортируйте CSV или включите интеграцию MikroTik.</p><a class="btn primary" href="#addform" data-client-panel="addform">Добавить устройство</a></td></tr>{% endif %}
+<tr id="clients-no-results" hidden><td colspan="6" class="empty">{{ icon('search','empty-icon') }}<h3>Ничего не найдено</h3><p>Измените запрос или сбросьте выбранный фильтр.</p><button type="button" class="btn" data-client-reset>Сбросить фильтры</button></td></tr>
+</tbody></table></div></div>
+</section>
 
-<div class="card" id="addform"><h3>{{ icon('plus') }} Добавить устройство</h3>
+<div class="card client-edit-panel" id="editform" hidden role="region" aria-labelledby="edit-client-title">
+<h3 class="h" id="edit-client-title">{{ icon('edit') }} Изменить <span class="mono" id="edit-client-mac"></span></h3>
+<form method="post" id="client-edit-form" data-action-template="{{ url_for('clients_edit', mac='PLACEHOLDER') }}">
+<div class="row2"><div><label for="edit-ip">IP</label><input id="edit-ip" name="ip" placeholder="192.168.1.50"></div>
+<div><label for="edit-name">Имя</label><input id="edit-name" name="name" placeholder="printer-3floor"></div></div>
+<label for="edit-comment">Комментарий</label><input id="edit-comment" name="comment" placeholder="HP LaserJet Pro">
+<div class="client-form-actions"><button class="primary">{{ icon('save') }} Сохранить изменения</button><button type="button" class="btn" id="client-edit-cancel">Отмена</button></div>
+</form></div>
+
+<details class="card client-form-panel" id="addform" {% if not clients %}open{% endif %}><summary>{{ icon('plus') }} <span>Добавить устройство вручную</span></summary>
 <form method="post" action="{{ url_for('clients_add') }}">
-<div class="row2">
-<div><label>MAC *</label><input name="mac" placeholder="AA:BB:CC:DD:EE:FF" required></div>
-<div><label>IP</label><input name="ip" placeholder="192.168.1.50"></div>
-</div>
-<div class="row2">
-<div><label>Имя</label><input name="name" placeholder="printer-3floor"></div>
-<div><label>Комментарий</label><input name="comment" placeholder="HP LaserJet Pro"></div>
-</div>
-<button class="primary">{{ icon('save') }} Сохранить</button>
-</form>
-</div>
+<div class="row2"><div><label for="add-mac">MAC *</label><input id="add-mac" name="mac" placeholder="AA:BB:CC:DD:EE:FF" autocomplete="off" required></div>
+<div><label for="add-ip">IP</label><input id="add-ip" name="ip" placeholder="192.168.1.50" autocomplete="off"></div></div>
+<div class="row2"><div><label for="add-name">Имя</label><input id="add-name" name="name" placeholder="printer-3floor" autocomplete="off"></div>
+<div><label for="add-comment">Комментарий</label><input id="add-comment" name="comment" placeholder="HP LaserJet Pro" autocomplete="off"></div></div>
+<div class="client-form-actions"><button class="primary">{{ icon('save') }} Сохранить устройство</button></div>
+</form></details>
 
-<div class="card" id="import"><h3>{{ icon('upload') }} Импорт из CSV</h3>
+<details class="card client-form-panel" id="import"><summary>{{ icon('upload') }} <span>Импорт устройств из CSV</span></summary>
 <form method="post" action="{{ url_for('clients_import') }}" enctype="multipart/form-data">
-<input type="file" name="file" accept=".csv,.txt" required>
-<small>Формат: <code>MAC,IP,Имя,Комментарий</code> (заголовок пропускается). Разделитель — запятая, точка с запятой или табуляция.
-MAC в любом формате: <code>AA:BB:CC:DD:EE:FF</code>, <code>aabbccddeeff</code>, <code>AA-BB-CC-DD-EE-FF</code>.
-Пустые поля не перезаписывают существующие.</small><br><br>
-<button class="primary">{{ icon('upload') }} Загрузить</button>
-</form>
-</div>
+<label for="client-csv">CSV-файл</label><input id="client-csv" type="file" name="file" accept=".csv,.txt,text/csv,text/plain" required>
+<p><small>Формат: <code>MAC,IP,Имя,Комментарий</code>. Заголовок пропускается. Разделитель — запятая, точка с запятой или табуляция.<br>
+MAC в любом формате: <code>AA:BB:CC:DD:EE:FF</code>, <code>aabbccddeeff</code>, <code>AA-BB-CC-DD-EE-FF</code>. Пустые поля не перезаписывают существующие.</small></p>
+<div class="client-form-actions"><button class="primary">{{ icon('upload') }} Загрузить CSV</button></div>
+</form></details>
 
 <script>
-function filt(v){v=v.toLowerCase();document.querySelectorAll('#ctab tbody tr').forEach(function(tr){
-tr.style.display=(!v||tr.textContent.toLowerCase().indexOf(v)>-1)?'':'none';});}
-function edit(mac,ip,name,comment){
-var f=document.createElement('form');f.method='post';
-f.action='{{ url_for("clients_edit", mac="PLACEHOLDER") }}'.replace('PLACEHOLDER',mac);
-var h='<div class="row2"><div><label>MAC</label><input value="'+mac+'" disabled></div><div><label>IP</label><input name="ip" value="'+ip+'"></div></div>';
-h+='<div class="row2"><div><label>Имя</label><input name="name" value="'+name+'"></div><div><label>Комментарий</label><input name="comment" value="'+comment+'"></div></div>';
-h+='<button class="primary">Сохранить</button> <a class="btn" href="{{ url_for("clients_page") }}">Отмена</a>';
-f.innerHTML=h;
-var c=document.getElementById('addform');c.innerHTML='<h3>Изменить '+mac+'</h3>';c.appendChild(f);
-c.scrollIntoView();
-}
+(function(){
+var body=document.getElementById('clients-body'),rows=Array.from(body.querySelectorAll('tr.client-row'));
+var headers=Array.from(document.querySelectorAll('[data-client-sort]'));
+var filters=Array.from(document.querySelectorAll('[data-client-filter]'));
+var search=document.getElementById('cq'),reset=document.getElementById('clients-reset');
+var feedback=document.getElementById('client-feedback'),coll=new Intl.Collator('ru',{numeric:true,sensitivity:'base'});
+var state={q:'',filter:'all',sort:'name',dir:1},editOrigin=null;
+try{var saved=JSON.parse(localStorage.getItem('sm_clients_sort')||'null');if(saved&&headers.some(function(h){return h.getAttribute('data-client-sort')===saved.k;})){state.sort=saved.k;state.dir=saved.d===-1?-1:1;}}catch(e){}
+function ipKey(ip){var m=/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(ip);if(!m)return null;return ((Number(m[1])*256+Number(m[2]))*256+Number(m[3]))*256+Number(m[4]);}
+function compare(a,b){var k=state.sort,x=a.getAttribute('data-'+k)||'',y=b.getAttribute('data-'+k)||'';if(k==='ip'){var xi=ipKey(x),yi=ipKey(y);if(xi!==null&&yi!==null)return xi-yi;if(xi!==null)return -1;if(yi!==null)return 1;}
+if(k==='name'&&!x&&!y)return coll.compare(a.getAttribute('data-mac'),b.getAttribute('data-mac'));if(k==='name'&&!x)return 1;if(k==='name'&&!y)return -1;return coll.compare(x,y);}
+function matches(row){var f=state.filter;if(f==='with_ip'&&!row.getAttribute('data-ip'))return false;if(f==='named'&&!row.getAttribute('data-name'))return false;if(f==='unnamed'&&row.getAttribute('data-name'))return false;
+var q=state.q.toLowerCase();if(!q)return true;if((row.getAttribute('data-search')||'').toLowerCase().indexOf(q)>=0)return true;var compact=q.replace(/[^a-z0-9]/g,'');return compact.length>=2&&(row.getAttribute('data-mac')||'').toLowerCase().replace(/[^a-z0-9]/g,'').indexOf(compact)>=0;}
+function render(){var visible=0;rows.forEach(function(row){var show=matches(row);row.hidden=!show;if(show)visible++;});
+rows.sort(function(a,b){return compare(a,b)*state.dir||coll.compare(a.getAttribute('data-mac'),b.getAttribute('data-mac'));}).forEach(function(row){body.appendChild(row);});
+document.getElementById('clients-visible').textContent='Показано '+visible+' из '+rows.length;reset.hidden=state.filter==='all'&&!state.q;
+filters.forEach(function(btn){var on=btn.getAttribute('data-client-filter')===state.filter;btn.classList.toggle('on',on);btn.setAttribute('aria-pressed',on?'true':'false');});
+headers.forEach(function(th){var on=th.getAttribute('data-client-sort')===state.sort;th.setAttribute('aria-sort',on?(state.dir>0?'ascending':'descending'):'none');th.querySelector('.arr').textContent=on?(state.dir>0?'▲':'▼'):'';});
+var initial=document.querySelector('[data-clients-empty]'),noResults=document.getElementById('clients-no-results');if(initial)initial.hidden=!(rows.length===0&&state.filter==='all'&&!state.q);noResults.hidden=visible!==0||(rows.length===0&&state.filter==='all'&&!state.q);}
+function clearFilters(){state.q='';state.filter='all';search.value='';render();search.focus();}
+function sortBy(th){var key=th.getAttribute('data-client-sort');if(state.sort===key)state.dir=-state.dir;else{state.sort=key;state.dir=1;}try{localStorage.setItem('sm_clients_sort',JSON.stringify({k:state.sort,d:state.dir}));}catch(e){}render();}
+function openPanel(id){var panel=document.getElementById(id);if(!panel)return;if(panel.tagName==='DETAILS')panel.open=true;panel.scrollIntoView({block:'start'});var field=panel.querySelector('input');if(field)field.focus({preventScroll:true});}
+document.querySelectorAll('[data-client-panel]').forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();openPanel(a.getAttribute('data-client-panel'));});});
+filters.forEach(function(btn){btn.addEventListener('click',function(){var f=btn.getAttribute('data-client-filter');state.filter=state.filter===f?'all':f;render();});});
+headers.forEach(function(th){th.addEventListener('click',function(){sortBy(th);});th.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();sortBy(th);}});});
+search.addEventListener('input',function(){state.q=this.value.trim();render();});reset.addEventListener('click',clearFilters);
+body.addEventListener('click',function(e){if(e.target.closest('[data-client-reset]')){clearFilters();return;}var copy=e.target.closest('[data-copy-mac]');if(copy){copyText(copy.getAttribute('data-copy-mac'));return;}var edit=e.target.closest('[data-edit-client]');if(edit)openEdit(edit);});
+function announce(text){feedback.textContent=text;}
+function copyText(mac){var done=navigator.clipboard&&window.isSecureContext?navigator.clipboard.writeText(mac):new Promise(function(resolve,reject){var area=document.createElement('textarea');area.value=mac;area.setAttribute('readonly','');area.style.position='fixed';area.style.opacity='0';document.body.appendChild(area);area.select();var ok=document.execCommand('copy');area.remove();if(ok)resolve();else reject(new Error('copy'));});Promise.resolve(done).then(function(){announce('MAC '+mac+' скопирован');}).catch(function(){announce('Не удалось скопировать MAC. Выделите его в строке устройства.');});}
+var editPanel=document.getElementById('editform'),editForm=document.getElementById('client-edit-form');
+function openEdit(btn){editOrigin=btn;editForm.action=editForm.getAttribute('data-action-template').replace('PLACEHOLDER',encodeURIComponent(btn.getAttribute('data-mac')));document.getElementById('edit-client-mac').textContent=btn.getAttribute('data-mac');
+document.getElementById('edit-ip').value=btn.getAttribute('data-ip')||'';document.getElementById('edit-name').value=btn.getAttribute('data-name')||'';document.getElementById('edit-comment').value=btn.getAttribute('data-comment')||'';editPanel.hidden=false;editPanel.scrollIntoView({block:'start'});document.getElementById('edit-ip').focus({preventScroll:true});announce('Редактирование '+btn.getAttribute('data-mac'));}
+function closeEdit(){editPanel.hidden=true;if(editOrigin)editOrigin.focus();}
+document.getElementById('client-edit-cancel').addEventListener('click',closeEdit);
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!editPanel.hidden){e.preventDefault();closeEdit();}});
+if(location.hash==='#import'||location.hash==='#addform')openPanel(location.hash.slice(1));
+render();
+})();
 </script>
 {% endblock %}""",
 
@@ -5973,6 +6051,8 @@ ICONS = {
     "info": '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
     "router": '<rect x="2" y="14" width="20" height="7" rx="2"/><path d="M6 18h.01M10 18h.01M15 10v4M17.84 7.17a4 4 0 00-5.66 0M20.66 4.34a8 8 0 00-11.31 0"/>',
     "list": '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+    "edit": '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z"/>',
+    "copy": '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>',
     "trash": '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/>',
 }
 _SVG = ('<svg class="ic{c}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
