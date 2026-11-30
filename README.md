@@ -40,6 +40,7 @@
 - Пауза и временное обслуживание отдельных устройств.
 - Родительские зависимости: при падении вышестоящего свича дочерние тревоги подавляются.
 - Сводка по состояниям, поиск, фильтры, сортировка, автоматическое обновление и ручной запуск опроса.
+- Фильтр «Недоступны за сутки» показывает текущие и восстановившиеся устройства со сбоями за последние 24 часа; в сведениях устройства доступно время последнего сбоя.
 - Адаптивный интерфейс для компьютера и смартфона, тёмная тема и управление с клавиатуры.
 
 ### Порты, клиенты и диагностика сети
@@ -254,6 +255,8 @@ sudo bash install.sh slave IP_PRIMARY 8080
 ## English overview
 
 **Switch Monitor** is a lightweight, self-hosted network switch and device monitoring dashboard built with Python, Flask and SQLite. It provides ICMP, TCP and SNMP v1/v2c checks, watched switch ports, traffic and error counters, MAC-address history, MikroTik integration, Telegram alerts and bot commands, uptime history, configuration export, compressed backups and safe restore.
+
+The dashboard includes a 24-hour outage filter that keeps recovered devices in the results and shows the latest outage timestamp in the device details.
 
 The responsive device directory includes filters, separator-insensitive MAC search, numeric IPv4 sorting, vendor and MikroTik metadata, safe editing, CSV import and compact mobile cards. Search results keep their padding aligned on desktop while wide tables scroll locally on smaller screens.
 

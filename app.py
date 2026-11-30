@@ -3669,6 +3669,24 @@ def switch_list():
     out = []
     # Словарь parent_id -> name для подсказок
     sw_names = {r["id"]: r["name"] for r in q("SELECT id, name FROM switches")}
+    # Переходы в down за сутки: видны даже после восстановления устройства.
+    # Читаем журнал одним запросом, а не делаем отдельный запрос для каждого свича.
+    down_24h_at = {}
+    down_prefix = "🔴 Свич недоступен: "
+    since_24h = (n - timedelta(hours=24)).strftime(TS_FMT)
+    recent_down_events = q(
+        "SELECT ts, text FROM events WHERE ts>=? AND text LIKE ? ORDER BY ts DESC",
+        (since_24h, down_prefix + "%"))
+    for event in recent_down_events:
+        first_line = (event["text"] or "").split("\n", 1)[0]
+        if not first_line.startswith(down_prefix):
+            continue
+        label = first_line[len(down_prefix):]
+        for suffix in (" (обслуживание)", " (родитель недоступен)"):
+            if label.endswith(suffix):
+                label = label[:-len(suffix)]
+                break
+        down_24h_at.setdefault(label, event["ts"])
     for r in q("SELECT * FROM switches"):
         down_ports = []
         try:
@@ -3685,6 +3703,10 @@ def switch_list():
                 maint_active = datetime.strptime(maint_until, TS_FMT) > n
             except (ValueError, TypeError):
                 maint_active = False
+        label = f"{r['name']} ({r['ip']})"
+        currently_down = r["status"] == "down" and bool(r["enabled"])
+        had_down_24h = currently_down or label in down_24h_at
+        last_down = down_24h_at.get(label) or (r["last_change"] if currently_down else None)
         out.append({
             "id": r["id"], "name": r["name"], "ip": r["ip"], "type": r["check_type"],
             "port": r["port"], "enabled": bool(r["enabled"]), "status": r["status"],
@@ -3696,6 +3718,7 @@ def switch_list():
             "parent_id": r["parent_id"], "parent_name": sw_names.get(r["parent_id"], "") if r["parent_id"] else "",
             "maintenance": maint_active, "maintenance_until": maint_until if maint_active else None,
             "latency_ms": r["last_latency_ms"] or 0,
+            "down_24h": had_down_24h, "last_down": last_down,
             "ubnt": _parse_ubnt_for_list(r["ubnt_state"]),
         })
     return out
@@ -5145,11 +5168,11 @@ main{--dashboard-accent:#0064e6}
 .live-badge[data-state=down]{background:var(--bad-bg);color:var(--bad)}.live-badge[data-state=paused]{background:var(--idle-bg);color:var(--muted)}
 .live-dot{width:7px;height:7px;border-radius:50%;background:currentColor;box-shadow:0 0 0 4px color-mix(in srgb,currentColor 14%,transparent);animation:live-pulse 1.6s ease-in-out infinite}
 .live-badge[data-state=down] .live-dot,.live-badge[data-state=paused] .live-dot{animation:none}
-.status-overview{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:22px;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;box-shadow:var(--shadow)}
+.status-overview{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));margin-bottom:22px;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;box-shadow:var(--shadow)}
 .status-filter{position:relative;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:88px;padding:15px 18px;border:0;border-right:1px solid var(--line);border-radius:0;background:var(--card);text-align:left;color:var(--text)}
 .status-filter:last-child{border-right:0}.status-filter:hover{background:var(--idle-bg)}.status-filter.on{background:#0064e60b;box-shadow:inset 0 -3px 0 var(--dashboard-accent)}
 .status-filter:focus-visible{z-index:1;outline:3px solid var(--dashboard-accent);outline-offset:-3px}.status-filter .n{font-size:29px;line-height:1;font-weight:750;font-variant-numeric:tabular-nums;letter-spacing:-.04em}
-.status-filter.up .n{color:var(--ok)}.status-filter.down .n{color:var(--bad)}.metric-copy{display:flex;flex-direction:column;gap:3px;min-width:0}.metric-copy .l{font-weight:700}.metric-hint{font-size:11.5px;color:var(--muted);white-space:nowrap}
+.status-filter.up .n{color:var(--ok)}.status-filter.down .n{color:var(--bad)}.status-filter.daily .n{color:var(--warn)}.metric-copy{display:flex;flex-direction:column;gap:3px;min-width:0}.metric-copy .l{font-weight:700}.metric-hint{font-size:11.5px;color:var(--muted);white-space:nowrap}
 .devices-section{margin-bottom:18px}.devices-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:10px}.devices-head>div{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.devices-head h2{margin:0;font-size:19px}.devices-head #visible-count{font-size:12.5px}
 .update-state{color:var(--muted);font-size:12px;text-align:right}.update-state.error{color:var(--bad);font-weight:600}
 .device-controls{display:flex;align-items:center;gap:10px;margin-bottom:12px}.search-box{position:relative;display:flex;align-items:center;flex:1;max-width:480px;margin:0;font-weight:400}.search-box>.ic{position:absolute;left:12px;width:17px;height:17px;color:var(--muted);pointer-events:none}.search-box input{padding-left:38px!important;min-height:44px}
@@ -5210,7 +5233,7 @@ td .sub.dn{white-space:normal;max-width:340px;line-height:1.3}
 @media (max-width:390px){.clients-actions{flex-direction:column}.clients-actions .btn{width:100%}.client-metric{padding:12px}.client-metric b{font-size:12.5px}.client-metric strong{font-size:23px}}
 @media (prefers-reduced-motion:reduce){.client-metric,.clients-table .client-row{transition:none}}
 @media (max-width:960px){.status-filter{padding:14px;min-height:82px}.metric-hint{display:none}.device-detail-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.devices-card .scroll{overflow-x:auto}}
-@media (max-width:720px){.dashboard-head{align-items:flex-start;flex-direction:column;gap:14px}.dashboard-head h1{font-size:27px}.dashboard-actions{width:100%}.dashboard-actions .btn{flex:1;justify-content:center}.status-overview{grid-template-columns:repeat(2,minmax(0,1fr))}.status-filter{min-height:70px;border-bottom:1px solid var(--line)}.status-filter:nth-child(2){border-right:0}.status-filter:nth-child(n+3){border-bottom:0}.status-filter .n{font-size:25px}.devices-head{align-items:flex-start;flex-direction:column;gap:4px}.update-state{text-align:left}.device-controls{flex-wrap:wrap}.search-box{max-width:none;flex-basis:100%}.auto-refresh{margin-left:0}.device-controls #reset-filters{margin-left:auto}.devices-card{background:transparent;border:0;box-shadow:none;overflow:visible}.devices-card .scroll{overflow:visible}.devices-table,.devices-table tbody{display:block}.devices-table thead{display:none}.devices-table tbody tr.device-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 12px;width:100%;margin:0 0 12px;padding:13px 14px;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow)}.devices-table tbody tr.device-row.expanded{margin-bottom:0;border-radius:10px 10px 0 0}.devices-table .devices-table td,.devices-table td{padding:0;border:0;white-space:normal}.devices-table .cell-name{grid-column:1;grid-row:1;min-width:0}.devices-table .cell-ip{grid-column:1;grid-row:2;color:var(--muted);font-size:12.5px}.devices-table .cell-status{grid-column:2;grid-row:1/3;min-width:0;max-width:145px;align-self:start;text-align:right}.devices-table .cell-status .sub,.devices-table .cell-status .chip{display:none}.devices-table .cell-type,.devices-table .cell-check,.devices-table .cell-since{display:none}.devices-table .cell-actions{display:none;grid-column:1/-1;grid-row:3}.devices-table .device-row.expanded .cell-actions{display:block;padding-top:9px;border-top:1px solid var(--line)}.devices-table .cell-actions .acts{justify-content:flex-start;gap:8px}.devices-table .cell-actions .ib{width:44px;height:44px}.devices-table .nm{align-items:flex-start;gap:7px}.devices-table .nm .dev{margin-top:9px}.devices-table .nm .switch-name{min-height:40px;overflow-wrap:anywhere}.devices-table .nm small{display:block;margin:2px 0 0 25px}.devices-table tr.device-detail{display:block;width:100%;height:0;margin:0;visibility:hidden}.devices-table tr.device-detail.open{height:auto;margin-bottom:12px;visibility:visible;background:var(--card);border:1px solid var(--line);border-top:0;border-radius:0 0 10px 10px;box-shadow:var(--shadow)}.devices-table tr.device-detail>td,.devices-table tr.device-detail.open>td{display:block;padding:0 12px;border:0}.device-detail-body{padding:12px;border-left:0;border-top:1px solid var(--line)}.device-detail-grid{grid-template-columns:1fr;gap:11px}.device-detail-grid>div{display:grid;grid-template-columns:minmax(105px,38%) 1fr;gap:8px}.device-detail-grid dt{margin:0}.empty{background:var(--card);border:1px dashed var(--line);border-radius:10px;padding:28px 18px}.addbox{margin-top:12px}}
+@media (max-width:720px){.dashboard-head{align-items:flex-start;flex-direction:column;gap:14px}.dashboard-head h1{font-size:27px}.dashboard-actions{width:100%}.dashboard-actions .btn{flex:1;justify-content:center}.status-overview{grid-template-columns:repeat(2,minmax(0,1fr))}.status-filter{min-height:70px;border-bottom:1px solid var(--line)}.status-filter:nth-child(2n){border-right:0}.status-filter:nth-child(n+3){border-bottom:0}.status-filter.daily{grid-column:1/-1;border-right:0;border-bottom:0}.status-filter .n{font-size:25px}.devices-head{align-items:flex-start;flex-direction:column;gap:4px}.update-state{text-align:left}.device-controls{flex-wrap:wrap}.search-box{max-width:none;flex-basis:100%}.auto-refresh{margin-left:0}.device-controls #reset-filters{margin-left:auto}.devices-card{background:transparent;border:0;box-shadow:none;overflow:visible}.devices-card .scroll{overflow:visible}.devices-table,.devices-table tbody{display:block}.devices-table thead{display:none}.devices-table tbody tr.device-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 12px;width:100%;margin:0 0 12px;padding:13px 14px;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow)}.devices-table tbody tr.device-row.expanded{margin-bottom:0;border-radius:10px 10px 0 0}.devices-table .devices-table td,.devices-table td{padding:0;border:0;white-space:normal}.devices-table .cell-name{grid-column:1;grid-row:1;min-width:0}.devices-table .cell-ip{grid-column:1;grid-row:2;color:var(--muted);font-size:12.5px}.devices-table .cell-status{grid-column:2;grid-row:1/3;min-width:0;max-width:145px;align-self:start;text-align:right}.devices-table .cell-status .sub,.devices-table .cell-status .chip{display:none}.devices-table .cell-type,.devices-table .cell-check,.devices-table .cell-since{display:none}.devices-table .cell-actions{display:none;grid-column:1/-1;grid-row:3}.devices-table .device-row.expanded .cell-actions{display:block;padding-top:9px;border-top:1px solid var(--line)}.devices-table .cell-actions .acts{justify-content:flex-start;gap:8px}.devices-table .cell-actions .ib{width:44px;height:44px}.devices-table .nm{align-items:flex-start;gap:7px}.devices-table .nm .dev{margin-top:9px}.devices-table .nm .switch-name{min-height:40px;overflow-wrap:anywhere}.devices-table .nm small{display:block;margin:2px 0 0 25px}.devices-table tr.device-detail{display:block;width:100%;height:0;margin:0;visibility:hidden}.devices-table tr.device-detail.open{height:auto;margin-bottom:12px;visibility:visible;background:var(--card);border:1px solid var(--line);border-top:0;border-radius:0 0 10px 10px;box-shadow:var(--shadow)}.devices-table tr.device-detail>td,.devices-table tr.device-detail.open>td{display:block;padding:0 12px;border:0}.device-detail-body{padding:12px;border-left:0;border-top:1px solid var(--line)}.device-detail-grid{grid-template-columns:1fr;gap:11px}.device-detail-grid>div{display:grid;grid-template-columns:minmax(105px,38%) 1fr;gap:8px}.device-detail-grid dt{margin:0}.empty{background:var(--card);border:1px dashed var(--line);border-radius:10px;padding:28px 18px}.addbox{margin-top:12px}}
 @media (max-width:560px){.bt,.nav-t{display:none}nav a{padding:8px 10px}.settings-head{align-items:stretch;flex-direction:column;gap:12px}.settings-head h2{font-size:22px}.settings-save{width:100%;justify-content:center}.settings-tab{padding:9px 11px;font-size:13px}}
 @media (max-width:820px){.tiles{grid-template-columns:repeat(2,1fr)}.grid2,.row2{grid-template-columns:1fr}.toolbar #q{width:100%;flex:1 1 100%}.settings-layout{grid-template-columns:minmax(0,1fr);gap:12px}.settings-nav{position:sticky;top:0;z-index:5;flex-direction:row;overflow-x:auto;overscroll-behavior-inline:contain;scrollbar-width:thin;padding:4px 0 8px;background:var(--bg)}.settings-tab{flex:none}.settings-tab[aria-selected=true]{box-shadow:inset 0 -3px 0 var(--primary)}}
 </style>{% block head %}{% endblock %}</head><body>
@@ -5247,6 +5270,7 @@ var n=cur==='dark'?'light':'dark';r.setAttribute('data-theme',n);try{localStorag
 <button type="button" class="status-filter up" data-f="up" aria-pressed="false"><span class="metric-copy"><span class="l">Работают</span><span class="metric-hint">доступны сейчас</span></span><span class="n" id="c-up">0</span></button>
 <button type="button" class="status-filter down" data-f="down" aria-pressed="false"><span class="metric-copy"><span class="l">Недоступны</span><span class="metric-hint">требуют внимания</span></span><span class="n" id="c-down">0</span></button>
 <button type="button" class="status-filter" data-f="paused" aria-pressed="false"><span class="metric-copy"><span class="l">На паузе</span><span class="metric-hint">опрос отключён</span></span><span class="n" id="c-paused">0</span></button>
+<button type="button" class="status-filter daily" data-f="down24" aria-pressed="false"><span class="metric-copy"><span class="l">Недоступны за сутки</span><span class="metric-hint">сбои за последние 24 часа</span></span><span class="n" id="c-down24">0</span></button>
 </div>
 <section class="devices-section" aria-labelledby="devices-title">
 <div class="devices-head"><div><h2 id="devices-title">Список устройств</h2><span class="muted" id="visible-count"></span></div>
@@ -5336,6 +5360,7 @@ function detailRow(s){
 var open=expanded.has(String(s.id)),method=s.type==='tcp'?'TCP-порт '+s.port:(s.type==='snmp'?'SNMP':'Ping');
 var details=detailItem('Адрес','<span class="mono">'+esc(s.ip)+'</span>')+detailItem('Метод проверки',esc(method))+
  detailItem('Последняя проверка',esc(s.last_check||''))+detailItem('Состояние изменилось',esc(s.last_change||''))+
+ detailItem('Последний сбой за 24 ч',s.down_24h?esc(s.last_down||'текущий сбой'):'Не зафиксирован')+
  detailItem('Родительский свич',esc(s.parent_name||''))+detailItem('Контролируемые порты',s.watch?esc(s.watch)+' порт.':'');
 if(s.latency_ms>0)details+=detailItem('Задержка',esc(s.latency_ms)+' мс');
 if(s.maintenance)details+=detailItem('Обслуживание до',esc(s.maintenance_until||''));
@@ -5350,12 +5375,14 @@ return '<div class="acts">'+
 '<button type="button" class="ib" data-act="toggle" data-id="'+s.id+'" title="'+toggle+': '+name+'" aria-label="'+toggle+': '+name+'">'+(s.enabled?I.pause:I.play)+'</button>'+
 '<button type="button" class="ib danger" data-act="remove" data-id="'+s.id+'" data-name="'+name+'" title="Удалить: '+name+'" aria-label="Удалить: '+name+'">'+I.trash+'</button></div>';}
 function render(){
-var cnt={all:DATA.length,up:0,down:0,paused:0};
-DATA.forEach(function(s){var e=eff(s);if(cnt[e]!==undefined)cnt[e]++;});
+var cnt={all:DATA.length,up:0,down:0,paused:0,down24:0};
+DATA.forEach(function(s){var e=eff(s);if(cnt[e]!==undefined)cnt[e]++;if(s.down_24h)cnt.down24++;});
 for(var k in cnt)$('c-'+k).textContent=cnt[k];
 document.title=(cnt.down?'('+cnt.down+') ':'')+'Switch Monitor';
 var qq=S.q.toLowerCase();
-var rows=DATA.filter(function(s){if(S.filter!=='all'&&eff(s)!==S.filter)return false;
+var rows=DATA.filter(function(s){
+if(S.filter==='down24'){if(!s.down_24h)return false;}
+else if(S.filter!=='all'&&eff(s)!==S.filter)return false;
 return !qq||s.name.toLowerCase().indexOf(qq)>=0||s.ip.toLowerCase().indexOf(qq)>=0;});
 var cmp=KEYS[S.sort]||KEYS.status;
 rows.sort(function(a,b){return cmp(a,b)*S.dir||KEYS.ip(a,b)||KEYS.name(a,b);});
