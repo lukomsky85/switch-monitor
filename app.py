@@ -258,6 +258,11 @@ def init_db():
         PRIMARY KEY(switch_id, if_index, mac)
     );
     CREATE INDEX IF NOT EXISTS port_clients_mac ON port_clients(mac);
+    CREATE TABLE IF NOT EXISTS port_labels(
+        switch_id INTEGER NOT NULL, if_index INTEGER NOT NULL,
+        label TEXT NOT NULL, updated TEXT NOT NULL,
+        PRIMARY KEY(switch_id, if_index)
+    );
     CREATE TABLE IF NOT EXISTS clients(
         mac TEXT PRIMARY KEY, ip TEXT, name TEXT, comment TEXT, iface TEXT, updated TEXT
     );
@@ -1512,6 +1517,8 @@ OID_SYSNAME = "1.3.6.1.2.1.1.5.0"
 OID_IFDESCR = "1.3.6.1.2.1.2.2.1.2"
 OID_IFSTATUS = "1.3.6.1.2.1.2.2.1.8"
 MAX_WATCH_PORTS = 64
+PORT_LABEL_MAX = 80
+MAX_IF_INDEX = 2147483647
 # ── Счётчики трафика и ошибок (ifXTable + ifTable) ──
 OID_IFINOCT = "1.3.6.1.2.1.2.2.1.10"      # ifInOctets (32-bit)
 OID_IFOUTOCT = "1.3.6.1.2.1.2.2.1.16"     # ifOutOctets
@@ -1744,6 +1751,24 @@ def snmp_walk_cols(host, community, bases, port=161, version=1, max_rows=4000, d
     cur, rows, partial = list(bases), {}, False
     use_bulk = int(version) == 1               # GETBULK есть только в v2c
     t_end = time.time() + deadline
+    if use_bulk and n > 1:
+        # GETBULK возвращает повторения каждой запрошенной колонки отдельно, а не
+        # гарантированные пары «порт, статус». Обходим колонки независимо и затем
+        # соединяем их по одинаковому суффиксу индекса (VLAN + MAC для Q-BRIDGE).
+        cols = []
+        for base in bases:
+            remaining = t_end - time.time()
+            if remaining <= 0:
+                return {}, True
+            col, col_partial = snmp_walk_cols(
+                host, community, [base], port, version, max_rows=max_rows,
+                deadline=remaining)
+            cols.append(col)
+            if col_partial:
+                partial = True
+        for sfx in cols[0]:
+            rows[sfx] = [col.get(sfx, [None])[0] for col in cols]
+        return rows, partial
     while True:
         if len(rows) >= max_rows or time.time() > t_end:
             partial = True
@@ -1806,8 +1831,12 @@ def _switch_label(sid):
 
 
 def _port_descr(sid, ifx):
-    """Описание порта: берём из port_state (ifDescr) или fallback на #ifx."""
-    r = q("SELECT port_state FROM switches WHERE id=?", (sid,), one=True)
+    """Пользовательская подпись важнее SNMP ifDescr/ifAlias; исходное описание сохраняется."""
+    r = q("SELECT s.port_state, l.label FROM switches s "
+          "LEFT JOIN port_labels l ON l.switch_id=s.id AND l.if_index=? "
+          "WHERE s.id=?", (int(ifx), sid), one=True)
+    if r and r["label"]:
+        return r["label"]
     if r and r["port_state"]:
         try:
             st = json.loads(r["port_state"])
@@ -2035,6 +2064,7 @@ def snmp_diag(sw):
         except Exception as e:  # noqa: BLE001
             add(key, name, oid, "empty", "нет данных: " + str(e)[:100])
     # Ubiquiti private MIB (enterprises.41112) — airMAX wireless stats
+    by = {p["key"]: p for p in out}
     if "ubiquiti" in str(by.get("descr", {}).get("detail", "")).lower() or \
        "airos" in str(by.get("descr", {}).get("detail", "")).lower() or \
        "edgeos" in str(by.get("descr", {}).get("detail", "")).lower():
@@ -2073,7 +2103,7 @@ def diag_verdict(probes, mt_on, info=None, why=""):
     if by["q"]["st"] == "ok" or by["d"]["st"] == "ok":
         return "Таблица MAC по SNMP доступна. Если на странице её нет — нажмите «Обновить MAC» и проверьте, что в настройках включена история/интеграция."
     t = ("Свич отвечает по SNMP, но не публикует таблицу MAC ни в Q-BRIDGE, ни в BRIDGE-MIB. "
-         "Привязать MAC к конкретным портам по SNMP на нём нельзя.")
+         "Привязать MAC к конкретным портам по SNMP на нём нельзя. Ручные подписи портов при этом работают.")
     if "DGS-1100" in by["descr"]["detail"]:
         t += " Так бывает у D-Link DGS-1100: по отзывам пользователей, SNMP у этой серии сильно урезан."
     if not mt_on:
@@ -3165,7 +3195,7 @@ def apply_snmp_extra(sw, extra, threshold):
                 e["pending"], e["cnt"] = cur, 1
             if e["cnt"] >= threshold:         # подтверждено несколькими проверками подряд
                 e["state"], e["pending"], e["cnt"] = cur, None, 0
-                msg = f"🔌 Порт {descr} (#{idx}) на {label}: " + ("🟢 поднялся" if cur == "up" else "🔴 упал")
+                msg = f"🔌 Порт {_port_descr(sw['id'], int(idx))} (#{idx}) на {label}: " + ("🟢 поднялся" if cur == "up" else "🔴 упал")
                 if cur == "down":
                     try:
                         msg += last_clients_text(sw["id"], int(idx))
@@ -3755,12 +3785,15 @@ def switch_list():
                 label = label[:-len(suffix)]
                 break
         down_24h_at.setdefault(label, event["ts"])
+    manual_port_labels = {(r["switch_id"], str(r["if_index"])): r["label"]
+                          for r in q("SELECT switch_id, if_index, label FROM port_labels")}
     for r in q("SELECT * FROM switches"):
         down_ports = []
         try:
             for idx, e in json.loads(r["port_state"] or "{}").items():
                 if e.get("state") == "down":
-                    down_ports.append(e.get("descr") or f"#{idx}")
+                    down_ports.append(manual_port_labels.get((r["id"], str(idx)))
+                                      or e.get("descr") or f"#{idx}")
         except (ValueError, AttributeError):
             pass
         # maintenance: True если сейчас активно
@@ -4092,6 +4125,7 @@ def add():
 @app.route("/delete/<int:sid>", methods=["POST"])
 @auth
 def delete(sid):
+    q("DELETE FROM port_labels WHERE switch_id=?", (sid,))
     q("DELETE FROM switches WHERE id=?", (sid,))
     return redirect(url_for("index"))
 
@@ -4183,11 +4217,52 @@ def ports(sid):
         flash("Выбор портов доступен только для свичей с проверкой SNMP")
         return redirect(url_for("index"))
     if request.method == "POST":
-        sel = sorted({int(x) for x in request.form.getlist("p") if x.isdigit()})[:MAX_WATCH_PORTS]
-        q("UPDATE switches SET watch_ports=?, port_state=NULL WHERE id=?",
-          (",".join(map(str, sel)) or None, sid))
-        flash(f"Контролируемых портов: {len(sel)}")
-        return redirect(url_for("index"))
+        sel = sorted({int(x) for x in request.form.getlist("p")
+                      if x.isdigit() and 0 < int(x) <= MAX_IF_INDEX})[:MAX_WATCH_PORTS]
+        new_watch = ",".join(map(str, sel)) or None
+        submitted = {}
+        for key, value in request.form.items():
+            m = re.fullmatch(r"label_([1-9]\d{0,9})", key)
+            if not m:
+                continue
+            ifx = int(m.group(1))
+            if ifx > MAX_IF_INDEX:
+                flash("Некорректный ifIndex в подписи порта")
+                return redirect(url_for("ports", sid=sid))
+            # Поле однострочное: убираем управляющие пробелы и ограничиваем длину.
+            label = " ".join((value or "").split())
+            if len(label) > PORT_LABEL_MAX:
+                flash(f"Подпись порта #{ifx} длиннее {PORT_LABEL_MAX} символов")
+                return redirect(url_for("ports", sid=sid))
+            submitted[ifx] = label
+        if len(submitted) > 400:
+            flash("За один раз можно сохранить не более 400 подписей")
+            return redirect(url_for("ports", sid=sid))
+        ts = now()
+        c = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            if new_watch != sw["watch_ports"]:
+                c.execute("UPDATE switches SET watch_ports=?, port_state=NULL WHERE id=?",
+                          (new_watch, sid))
+            else:
+                c.execute("UPDATE switches SET watch_ports=? WHERE id=?", (new_watch, sid))
+            for ifx, label in submitted.items():
+                if label:
+                    c.execute("INSERT INTO port_labels(switch_id, if_index, label, updated) "
+                              "VALUES(?,?,?,?) ON CONFLICT(switch_id, if_index) "
+                              "DO UPDATE SET label=excluded.label, updated=excluded.updated",
+                              (sid, ifx, label, ts))
+                else:
+                    c.execute("DELETE FROM port_labels WHERE switch_id=? AND if_index=?", (sid, ifx))
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        finally:
+            c.close()
+        flash(f"Контролируемых портов: {len(sel)}; пользовательских подписей: "
+              f"{sum(bool(x) for x in submitted.values())}")
+        return redirect(url_for("ports", sid=sid) if submitted else url_for("index"))
     try:
         rows = snmp_walk_ifaces(sw["ip"], sw["snmp_community"] or "public", sw["port"] or 161,
                                 1 if sw["snmp_version"] is None else sw["snmp_version"])
@@ -4195,7 +4270,10 @@ def ports(sid):
     except Exception as e:  # noqa: BLE001
         rows, err = {}, str(e)
     watched = {int(x) for x in (sw["watch_ports"] or "").split(",") if x.isdigit()}
-    return render_template("ports.html", sw=sw, rows=sorted(rows.items()), err=err, watched=watched)
+    labels = {r["if_index"]: r["label"]
+              for r in q("SELECT if_index, label FROM port_labels WHERE switch_id=?", (sid,))}
+    return render_template("ports.html", sw=sw, rows=sorted(rows.items()), err=err,
+                           watched=watched, labels=labels, label_max=PORT_LABEL_MAX)
 
 
 @app.route("/ports/<int:sid>/uplink", methods=["POST"])
@@ -5231,6 +5309,8 @@ tr.up .dev{color:var(--ok)}tr.down .dev{color:var(--bad)}
 h3.h{display:flex;align-items:center;gap:8px}h3.h .ic{width:18px;height:18px;color:var(--primary)}
 details.card>summary{display:flex;align-items:center;gap:8px}
 .toolbar2{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:6px 0 12px}.toolbar2 input{max-width:340px}
+#ptab input[name^=label_]{min-height:44px}
+@media(max-width:720px){.ports-card .btn,.ports-card button.primary{min-height:44px}}
 .db-maintenance-btn{min-height:44px}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 main{--dashboard-accent:#0064e6}
@@ -6270,7 +6350,8 @@ document.getElementById('ugraph').innerHTML=svg;
 {% endblock %}""",
 
 "ports.html": r"""{% extends "base.html" %}{% block body %}
-<div class="card"><h3>Порты: {{ sw.name }} <span class="muted mono">({{ sw.ip }})</span></h3>
+<div class="card ports-card"><h3>Порты: {{ sw.name }} <span class="muted mono">({{ sw.ip }})</span></h3>
+<p><small class="muted">Своя подпись сохраняется в Switch Monitor и не зависит от таблицы MAC. Она заменяет описание SNMP в интерфейсе и уведомлениях; пустое поле удаляет подпись. Сохраняются подписи и контролируемые порты общей кнопкой внизу.</small></p>
 {% if err %}<p class="dn">Не удалось получить список интерфейсов: {{ err }}</p>{% endif %}
 <form method="post">
 <p><button type="button" class="btn" onclick="sel(function(c){return true})">Отметить все</button>
@@ -6281,16 +6362,17 @@ document.getElementById('ugraph').innerHTML=svg;
 <button type="button" class="btn" onclick="diag()">{{ icon('activity') }} Диагностика</button>
 <span class="muted" id="mtinfo"></span></div>
 <div id="diag"></div>
-<div class="scroll"><table id="ptab"><thead><tr><th>Следить</th><th>№ (ifIndex)</th><th>Интерфейс</th><th>Сейчас</th><th>Трафик / ошибки</th><th>Клиенты: MAC · IP · имя</th></tr></thead><tbody>
-<tr id="behindrow" class="hid"><td></td><td class="mono">—</td><td><b>Весь свич</b><div class="muted"><small>данные MikroTik</small></div></td><td></td><td></td><td class="cl" data-if="0"><span class="muted">…</span></td></tr>
+<div class="scroll"><table id="ptab"><thead><tr><th>Следить</th><th>№ (ifIndex)</th><th>Интерфейс</th><th>Своя подпись</th><th>Сейчас</th><th>Трафик / ошибки</th><th>Клиенты: MAC · IP · имя</th></tr></thead><tbody>
+<tr id="behindrow" class="hid"><td></td><td class="mono">—</td><td><b>Весь свич</b><div class="muted"><small>данные MikroTik</small></div></td><td></td><td></td><td></td><td class="cl" data-if="0"><span class="muted">…</span></td></tr>
 {% for idx, r in rows %}<tr>
 <td><input type="checkbox" name="p" value="{{ idx }}" data-up="{{ 1 if r.status == 1 else 0 }}" {% if idx in watched %}checked{% endif %}></td>
-<td class="mono">{{ idx }}</td><td>{{ r.descr }}</td>
+<td class="mono">{{ idx }}</td><td><b class="port-title">{{ labels.get(idx) or r.descr }}</b>{% if labels.get(idx) %}<div class="muted"><small>SNMP: {{ r.descr }}</small></div>{% endif %}</td>
+<td><input type="text" name="label_{{ idx }}" value="{{ labels.get(idx, '') }}" maxlength="{{ label_max }}" placeholder="Например, кабинет 12" aria-label="Подпись порта {{ idx }}" style="min-width:180px"></td>
 <td>{% if r.status == 1 %}<span class="pill up">{{ icon('check-circle') }}up</span>{% else %}<span class="pill down">{{ icon('x-circle') }}down</span>{% endif %}</td>
 <td class="ct" data-if="{{ idx }}"><span class="muted">—</span></td>
 <td class="cl" data-if="{{ idx }}"><span class="muted">…</span></td></tr>
-{% else %}<tr><td colspan="6" class="empty">Интерфейсы не получены</td></tr>{% endfor %}</tbody></table></div>
-<p><small>Отметьте порты (аплинки, важные устройства): при их падении или подъёме придёт уведомление в Telegram. Не больше 64.</small></p>
+{% else %}<tr><td colspan="7" class="empty">Интерфейсы не получены</td></tr>{% endfor %}</tbody></table></div>
+<p><small>Отметьте порты (аплинки, важные устройства): при их падении или подъёме придёт уведомление в Telegram. Не больше 64. Подпись может быть задана даже при пустой MAC-таблице.</small></p>
 <button class="primary">Сохранить</button> <a class="btn" href="{{ url_for('index') }}">Отмена</a></form></div>
 <script>function sel(f){document.querySelectorAll('input[name=p]').forEach(function(c){c.checked=f(c);});}
 var MURL='{{ url_for("ports_macs", sid=sw.id) }}';
@@ -6298,7 +6380,7 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){retur
 function cli(c){var n=c.comment||c.name;
 return '<div class="cli"><span class="mono">'+esc(c.mac)+'</span>'+(c.ip?' <b>'+esc(c.ip)+'</b>':'')+(n?' <span>'+esc(n)+'</span>':'')+(c.name&&c.comment?' <small class="muted">('+esc(c.name)+')</small>':'')+(c.vlan?' <small class="muted">VLAN '+c.vlan+'</small>':'')+'</div>';}
 function fdt(t){return t?t.slice(8,10)+'.'+t.slice(5,7)+' '+t.slice(11,16):'';}
-function pd(i){var td=document.querySelector('td.cl[data-if="'+i+'"]');return td?td.parentNode.cells[2].textContent.trim():'#'+i;}
+function pd(i){var td=document.querySelector('td.cl[data-if="'+i+'"]'),t=td&&td.parentNode.cells[2].querySelector('.port-title');return t?t.textContent.trim():'#'+i;}
 function wcli(c){var n=c.comment||c.name;
 return '<div class="cli off"><span class="mono">'+esc(c.mac)+'</span>'+(c.ip?' <b>'+esc(c.ip)+'</b>':'')+(n?' <span>'+esc(n)+'</span>':'')+' <small>· '+fdt(c.first)+' → '+fdt(c.last)+(c.moved_to?' · <span class="mv">сейчас на порту '+esc(pd(c.moved_to))+'</span>':'')+'</small></div>';}
 function diag(){var box=document.getElementById('diag');box.innerHTML='<p class="muted">проверяю свич…</p>';

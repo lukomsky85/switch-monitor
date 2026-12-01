@@ -46,6 +46,7 @@
 ### Порты, клиенты и диагностика сети
 
 - Выбор контролируемых интерфейсов по ifIndex.
+- Ручные подписи портов сохраняются в SQLite независимо от FDB/MAC-таблицы, используются в интерфейсе, сводках и Telegram-уведомлениях; исходное SNMP-описание сохраняется, а пустое поле удаляет подпись.
 - Состояние портов, скорость, входящий и исходящий трафик.
 - Счётчики ошибок и отброшенных пакетов, предупреждения о превышении порогов.
 - История MAC-адресов на портах и поиск клиента по MAC, IP, имени или комментарию.
@@ -79,6 +80,14 @@
 - Последовательное обновление standby и primary с проверкой фактического коммита и перезапуска.
 - Автоматические `PRAGMA optimize` и WAL checkpoint; ручной `VACUUM` по запросу.
 - Production-конфигурация Gunicorn с одним worker и несколькими потоками.
+
+### Если коммутатор не отдаёт MAC-таблицу
+
+На странице **«Порты»** можно вручную подписать любой полученный интерфейс: например, `Аплинк на ядро` или `Кабинет 12`. Для этого не нужны FDB и MAC-адреса. Подписи не перезаписываются при SNMP-опросе, входят в обычные резервные копии БД и реплицируются на standby вместе со снимком SQLite.
+
+Кнопка **«Диагностика»** отдельно проверяет `sysDescr`, `GETBULK`, Q-BRIDGE (`dot1qTpFdbPort`), BRIDGE (`dot1dTpFdbPort`) и соответствие `dot1dBasePortIfIndex → ifIndex`. Если стандартные таблицы пусты, причина может быть не в доступности SNMP, а в ограничениях прошивки, представлении SNMP (view/ACL), отсутствии поддерживаемой MIB или необходимости читать FDB в контексте отдельных VLAN. Для точного вывода нужны модель, версия прошивки и результат этой диагностики.
+
+**SSH в текущей версии не используется и SSH-пароли не сохраняются.** Для ручной диагностики можно подключиться к коммутатору по SSH и выполнить команду просмотра FDB из документации производителя (синтаксис зависит от модели и прошивки). Автоматический SSH-опрос целесообразно добавлять только под конкретное устройство: нужен отдельный read-only аккаунт или ключ, строгая проверка host key и разбор вывода с учётом пагинации и вариантов CLI. SSH может помочь получить фирменную FDB, но не исправляет ошибки SNMP сам по себе.
 
 ## Быстрый старт
 
@@ -261,6 +270,8 @@ sudo bash install.sh slave IP_PRIMARY 8080
 The dashboard includes a 24-hour outage filter that keeps recovered devices in the results and shows the latest outage timestamp in the device details.
 
 The responsive device directory includes filters, separator-insensitive MAC search, numeric IPv4 sorting, vendor and MikroTik metadata, safe editing, CSV import and compact mobile cards. Search results keep their padding aligned on desktop while wide tables scroll locally on smaller screens.
+
+Administrators can assign persistent per-ifIndex port labels even when the switch exposes no FDB/MAC table. Labels override SNMP descriptions in the UI, port summaries and Telegram alerts without destroying the original descriptions; clearing a field restores automatic naming. Built-in diagnostics distinguish general SNMP availability from Q-BRIDGE/BRIDGE FDB support and bridge-port mapping. SSH is not currently used for polling or credential storage: a vendor-specific SSH fallback would require a read-only account or key, strict host-key verification and firmware-aware CLI parsing.
 
 For production deployments, Switch Monitor includes a Gunicorn configuration and a systemd installer. Its optional active-passive HA mode uses keepalived/VRRP, a local SQLite database on each node and authenticated HTTP(S) snapshot replication — no shared NFS or sshfs database is required. Cluster-aware Git updates and rollback, readiness checks, standby read-only mode and controlled switchover help keep the monitoring service manageable and resilient.
 
