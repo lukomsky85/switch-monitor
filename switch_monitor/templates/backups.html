@@ -1,0 +1,26 @@
+{% extends "base.html" %}{% block body %}
+<div class="card"><h3 class="h">{{ icon('save') }}Резервные копии</h3>
+<p class="muted" style="margin-top:0">Согласованные снимки SQLite в формате <code>.db.gz</code>. Копии хранятся локально на этом узле, отдельно от рабочей БД.</p>
+<div class="toolbar2">
+{% if can_write %}<form method="post" action="{{ url_for('backup_create') }}" style="margin:0" onsubmit="this.querySelector('button').disabled=true">
+<button type="submit" class="btn primary">{{ icon('plus') }} Создать копию сейчас</button></form>{% endif %}
+<a class="btn" href="{{ url_for('settings') }}">{{ icon('sliders') }} Настройки</a>
+</div>
+<small>Автоматическая копия — каждые {{ interval }} ч, если узел primary. Хранятся: авто — {{ retention.daily }}, еженедельные — {{ retention.weekly }}, ручные и служебные — {{ retention.manual }}. Перед Git-обновлением и восстановлением создаются дополнительные служебные копии.</small>
+</div>
+<div class="card tablecard"><div class="scroll"><table><thead><tr><th>Создана</th><th>Тип</th><th>Файл</th><th>Размер</th><th></th></tr></thead><tbody>
+{% for b in backups %}<tr>
+<td class="mono" style="white-space:nowrap">{{ b.created }}</td>
+<td><span class="tag">{{ category_labels[b.category] }}</span></td>
+<td class="mono" style="white-space:normal;min-width:280px;word-break:break-all">{{ b.name }}</td>
+<td style="white-space:nowrap">{{ b.size_human }}</td>
+<td><div class="acts">
+<a class="ib" href="{{ url_for('backup_download', category=b.category, name=b.name) }}" title="Скачать копию" aria-label="Скачать копию">{{ icon('download') }}</a>
+{% if can_write %}<form method="post" action="{{ url_for('backup_restore', category=b.category, name=b.name) }}" style="margin:0"
+ onsubmit="if(!confirm('Восстановить базу данных из {{ b.name }}?\n\nТекущие данные будут заменены. Перед этим автоматически будет создана спасательная копия.'))return false;this.querySelector('button').disabled=true;return true">
+<button type="submit" class="ib danger" title="Восстановить из этой копии" aria-label="Восстановить из этой копии">{{ icon('upload') }}</button></form>{% endif %}
+</div></td></tr>
+{% else %}<tr><td colspan="5" class="empty">Резервных копий пока нет{% if can_write %} — создайте первую вручную или дождитесь автоматического запуска{% endif %}.</td></tr>{% endfor %}
+</tbody></table></div></div>
+<small>Восстановление заменяет содержимое локальной БД. В кластере эти действия доступны только на primary; standby показывает свои локальные файлы копий.</small>
+{% endblock %}

@@ -10,7 +10,7 @@
 #   sudo bash install.sh uninstall                    — удаление службы
 #
 # NFS и sshfs больше не используются. Между узлами нужны TCP-порт приложения и VRRP.
-# Файлы app.py, gunicorn.conf.py и requirements.txt должны лежать рядом со скриптом.
+# app.py, пакет switch_monitor/, gunicorn.conf.py и requirements.txt должны лежать рядом со скриптом.
 set -euo pipefail
 
 APP_NAME="switch-monitor"
@@ -126,7 +126,7 @@ if [[ "$MODE" == "uninstall" ]]; then
     exit 0
 fi
 
-for f in app.py gunicorn.conf.py requirements.txt cluster_enable.py; do
+for f in app.py gunicorn.conf.py requirements.txt cluster_enable.py switch_monitor/__init__.py; do
     [[ -f "${SRC_DIR}/${f}" ]] || { echo "Не найден ${SRC_DIR}/${f}" >&2; exit 1; }
 done
 
@@ -160,6 +160,10 @@ echo "==> Копирование программы в ${APP_DIR}"
 install -m 0644 "${SRC_DIR}/app.py" "${APP_DIR}/app.py"
 install -m 0644 "${SRC_DIR}/gunicorn.conf.py" "${APP_DIR}/gunicorn.conf.py"
 install -m 0644 "${SRC_DIR}/requirements.txt" "${APP_DIR}/requirements.txt"
+# Пакет содержит Python-модули и файловые Jinja-шаблоны.
+mkdir -p "${APP_DIR}/switch_monitor"
+cp -a "${SRC_DIR}/switch_monitor/." "${APP_DIR}/switch_monitor/"
+find "${APP_DIR}/switch_monitor" -type d -name __pycache__ -prune -exec rm -rf {} +
 # Root-помощник находится вне APP_DIR: веб-пользователь не может изменить его код.
 install -m 0755 "${SRC_DIR}/cluster_enable.py" "${CLUSTER_HELPER}"
 

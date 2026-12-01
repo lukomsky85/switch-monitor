@@ -1,0 +1,76 @@
+{% extends "base.html" %}{% block body %}
+<div class="card ports-card"><h3>Порты: {{ sw.name }} <span class="muted mono">({{ sw.ip }})</span></h3>
+<p><small class="muted">Своя подпись сохраняется в Switch Monitor и не зависит от таблицы MAC. Она заменяет описание SNMP в интерфейсе и уведомлениях; пустое поле удаляет подпись. Сохраняются подписи и контролируемые порты общей кнопкой внизу.</small></p>
+{% if err %}<p class="dn">Не удалось получить список интерфейсов: {{ err }}</p>{% endif %}
+<form method="post">
+<p><button type="button" class="btn" onclick="sel(function(c){return true})">Отметить все</button>
+<button type="button" class="btn" onclick="sel(function(c){return c.dataset.up==='1'})">Только поднятые (up)</button>
+<button type="button" class="btn" onclick="sel(function(c){return false})">Снять все</button></p>
+<div class="toolbar2"><input id="pq" placeholder="Поиск: MAC, IP, имя клиента, порт…" onkeydown="if(event.key==='Enter')return false" oninput="filt(this.value)">
+<button type="button" class="btn" id="macbtn" onclick="loadMacs(true)">{{ icon('refresh') }} Обновить MAC</button>
+<button type="button" class="btn" onclick="diag()">{{ icon('activity') }} Диагностика</button>
+<span class="muted" id="mtinfo"></span></div>
+<div id="diag"></div>
+<div class="scroll"><table id="ptab"><thead><tr><th>Следить</th><th>№ (ifIndex)</th><th>Интерфейс</th><th>Своя подпись</th><th>Сейчас</th><th>Трафик / ошибки</th><th>Клиенты: MAC · IP · имя</th></tr></thead><tbody>
+<tr id="behindrow" class="hid"><td></td><td class="mono">—</td><td><b>Весь свич</b><div class="muted"><small>данные MikroTik</small></div></td><td></td><td></td><td></td><td class="cl" data-if="0"><span class="muted">…</span></td></tr>
+{% for idx, r in rows %}<tr>
+<td><input type="checkbox" name="p" value="{{ idx }}" data-up="{{ 1 if r.status == 1 else 0 }}" {% if idx in watched %}checked{% endif %}></td>
+<td class="mono">{{ idx }}</td><td><b class="port-title">{{ labels.get(idx) or r.descr }}</b>{% if labels.get(idx) %}<div class="muted"><small>SNMP: {{ r.descr }}</small></div>{% endif %}</td>
+<td><input type="text" name="label_{{ idx }}" value="{{ labels.get(idx, '') }}" maxlength="{{ label_max }}" placeholder="Например, кабинет 12" aria-label="Подпись порта {{ idx }}" style="min-width:180px"></td>
+<td>{% if r.status == 1 %}<span class="pill up">{{ icon('check-circle') }}up</span>{% else %}<span class="pill down">{{ icon('x-circle') }}down</span>{% endif %}</td>
+<td class="ct" data-if="{{ idx }}"><span class="muted">—</span></td>
+<td class="cl" data-if="{{ idx }}"><span class="muted">…</span></td></tr>
+{% else %}<tr><td colspan="7" class="empty">Интерфейсы не получены</td></tr>{% endfor %}</tbody></table></div>
+<p><small>Отметьте порты (аплинки, важные устройства): при их падении или подъёме придёт уведомление в Telegram. Не больше 64. Подпись может быть задана даже при пустой MAC-таблице.</small></p>
+<button class="primary">Сохранить</button> <a class="btn" href="{{ url_for('index') }}">Отмена</a></form></div>
+<script>function sel(f){document.querySelectorAll('input[name=p]').forEach(function(c){c.checked=f(c);});}
+var MURL='{{ url_for("ports_macs", sid=sw.id) }}';
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function cli(c){var n=c.comment||c.name;
+return '<div class="cli"><span class="mono">'+esc(c.mac)+'</span>'+(c.ip?' <b>'+esc(c.ip)+'</b>':'')+(n?' <span>'+esc(n)+'</span>':'')+(c.name&&c.comment?' <small class="muted">('+esc(c.name)+')</small>':'')+(c.vlan?' <small class="muted">VLAN '+c.vlan+'</small>':'')+'</div>';}
+function fdt(t){return t?t.slice(8,10)+'.'+t.slice(5,7)+' '+t.slice(11,16):'';}
+function pd(i){var td=document.querySelector('td.cl[data-if="'+i+'"]'),t=td&&td.parentNode.cells[2].querySelector('.port-title');return t?t.textContent.trim():'#'+i;}
+function wcli(c){var n=c.comment||c.name;
+return '<div class="cli off"><span class="mono">'+esc(c.mac)+'</span>'+(c.ip?' <b>'+esc(c.ip)+'</b>':'')+(n?' <span>'+esc(n)+'</span>':'')+' <small>· '+fdt(c.first)+' → '+fdt(c.last)+(c.moved_to?' · <span class="mv">сейчас на порту '+esc(pd(c.moved_to))+'</span>':'')+'</small></div>';}
+function diag(){var box=document.getElementById('diag');box.innerHTML='<p class="muted">проверяю свич…</p>';
+fetch(MURL.replace('/macs','/diag'),{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
+var h='<div class="card diagc"><b>Диагностика SNMP</b><table><tbody>';
+d.probes.forEach(function(p){h+='<tr><td class="'+(p.st==='ok'?'dg-ok':p.st==='err'?'dg-er':'muted')+'">'+(p.st==='ok'?'✓':p.st==='err'?'✕':'–')+'</td><td>'+esc(p.name)+'<div class="mono muted">'+esc(p.oid)+'</div></td><td>'+esc(p.detail)+'</td></tr>';});
+h+='</tbody></table><p>'+esc(d.verdict)+'</p><button type="button" class="btn" onclick="document.getElementById(\'diag\').innerHTML=\'\'">Закрыть</button></div>';
+box.innerHTML=h;}).catch(function(){box.innerHTML='<p class="dn">не удалось выполнить диагностику</p>';});}
+function setUp(p){fetch(MURL.replace('/macs','/uplink'),{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'mt_uplink='+encodeURIComponent(p)}).then(function(){location.reload();});}
+function filt(v){v=v.toLowerCase();document.querySelectorAll('#ptab tbody tr').forEach(function(tr){tr.style.display=(!v||tr.textContent.toLowerCase().indexOf(v)>-1)?'':'none';});}
+function loadMacs(force){var info=document.getElementById('mtinfo'),btn=document.getElementById('macbtn');
+btn.disabled=true;info.textContent='читаю таблицу MAC со свича…';
+fetch(MURL+(force?'?refresh=1':''),{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
+btn.disabled=false;
+if(!d.ok){info.innerHTML='<span class="dn">'+esc(d.err||'ошибка')+'</span>'+(d.hint?' <small class="muted">'+esc(d.hint)+'</small>':'')+' <a href="#" onclick="diag();return false">Диагностика</a>';
+if(d.mt_ports&&d.mt_ports.length){var u=MURL.replace('/macs','/uplink'),b='<div class="upl"><div class="muted">Выберите порт MikroTik, в который включён этот свич (клиентов на порту / примеры):</div>';
+d.mt_ports.forEach(function(p){b+='<button type="button" class="btn" style="margin:4px 6px 0 0" data-p="'+esc(p.port)+'" title="'+esc(p.sample)+'" onclick="setUp(this.dataset.p)">'+esc(p.port)+' · '+p.count+(p.sample?' <small class="muted">'+esc(p.sample)+'</small>':'')+'</button>';});
+info.innerHTML+=b+'</div>';}
+document.querySelectorAll('td.cl').forEach(function(td){td.innerHTML='<span class="muted">—</span>';});return;}
+if(d.mode==='mikrotik')document.getElementById('behindrow').classList.remove('hid');
+document.querySelectorAll('td.cl').forEach(function(td){var k=td.dataset['if'],l=d.ports[k]||[],w=(d.was||{})[k]||[];
+var cb=td.parentNode.querySelector('input[name=p]'),down=cb&&cb.dataset.up==='0';
+var h=l.length>6?'<details><summary>'+l.length+' устройств'+(l.length>=20?' (похоже на аплинк)':'')+'</summary>'+l.map(cli).join('')+'</details>':l.map(cli).join('');
+if(!l.length&&!w.length)h='<span class="muted">—</span>';
+else if(!l.length)h='<div class="muted">сейчас никого</div>';
+if(w.length)h+='<details class="wasd"'+(down||!l.length?' open':'')+'><summary>были подключены ('+w.length+')</summary>'+w.map(wcli).join('')+'</details>';
+td.innerHTML=h;});
+var t='MAC найдено: '+d.total+(d.partial?' (список обрезан)':'')+(d.history?'':' · история выключена (Настройки)');
+if(d.mt==='ok')t+=' · MikroTik: '+esc(d.mt_last);
+else if(d.mt==='error')t+=' · <span class="dn">MikroTik: '+esc(d.mt_err)+'</span>';
+else t+=' · MikroTik не подключён (Настройки) — тогда видны только MAC';
+if(d.note)t+=' · <span class="mv">'+esc(d.note)+'</span>';info.innerHTML=t;}).catch(function(){btn.disabled=false;info.innerHTML='<span class="dn">нет связи с сервером</span>';});}
+function fmtRate(bps){if(!bps||bps<0)return '0';var u=[[1e9,'Г'],[1e6,'М'],[1e3,'К']];for(var i=0;i<u.length;i++){if(bps>=u[i][0])return (bps/u[i][0]).toFixed(1)+' '+u[i][1]+'бит/с';}return Math.round(bps)+' бит/с';}
+function loadCounters(){var cells=document.querySelectorAll('td.ct[data-if]');if(!cells.length)return;
+fetch(MURL.replace('/macs','/counters'),{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
+if(!d.ok){cells.forEach(function(td){td.innerHTML='<span class="muted">'+esc(d.err||'')+'</span>';});return;}
+cells.forEach(function(td){var k=td.dataset['if'],p=d.ports[k];if(!p){td.innerHTML='<span class="muted">—</span>';return;}
+var h='<div class="mono"><small><b>'+fmtRate(p.in_bps)+'</b> ↓ / <b>'+fmtRate(p.out_bps)+'</b> ↑</small>';
+if(p.d_in_err+p.d_out_err+p.d_in_disc+p.d_out_disc>0){h+=' <span class="chip">ошибки +'+(p.d_in_err+p.d_out_err+p.d_in_disc+p.d_out_disc)+'</span>';}
+if(p.speed){var pct=Math.max(p.in_bps,p.out_bps)*100/p.speed;if(pct>=50)h+=' <span class="chip">'+Math.round(pct)+'%</span>';}
+h+='</div>';td.innerHTML=h;});}).catch(function(){cells.forEach(function(td){td.innerHTML='<span class="muted">—</span>';});});}
+loadMacs(false);
+loadCounters();</script>
+{% endblock %}

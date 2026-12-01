@@ -1,0 +1,6 @@
+{% extends "base.html" %}{% block body %}
+<div class="card tablecard"><div class="scroll"><table><thead><tr><th></th><th>Время</th><th>Событие</th></tr></thead><tbody>
+{% for e in events %}{% set v = event_view(e.text) %}<tr><td class="evi {{ v[1] }}">{{ icon(v[0]) }}</td><td class="mono">{{ e.ts }}</td><td style="white-space:pre-line">{{ v[2] }}</td></tr>
+{% else %}<tr><td colspan="3" class="empty">Событий пока нет</td></tr>{% endfor %}</tbody></table></div></div>
+<small>Показаны последние 200 событий.</small>
+{% endblock %}

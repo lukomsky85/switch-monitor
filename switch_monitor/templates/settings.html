@@ -1,0 +1,443 @@
+{% extends "base.html" %}{% block body %}
+<div class="settings-head"><div><h2>Настройки</h2><p>Параметры сгруппированы по задачам. Изменения во всех разделах сохраняются одной кнопкой.</p></div>
+<button type="submit" form="settings-form" class="primary settings-save">{{ icon('save') }} Сохранить настройки</button></div>
+<div class="settings-layout">
+<div class="settings-nav" role="tablist" aria-label="Разделы настроек">
+<a class="settings-tab" id="tab-monitoring" href="#panel-monitoring" role="tab" aria-controls="panel-monitoring" aria-selected="true" data-settings-tab="monitoring">{{ icon('activity') }}Мониторинг</a>
+<a class="settings-tab" id="tab-notifications" href="#panel-notifications" role="tab" aria-controls="panel-notifications" aria-selected="false" data-settings-tab="notifications">{{ icon('bell') }}Уведомления</a>
+<a class="settings-tab" id="tab-integrations" href="#panel-integrations" role="tab" aria-controls="panel-integrations" aria-selected="false" data-settings-tab="integrations">{{ icon('plug') }}Интеграции</a>
+<a class="settings-tab" id="tab-cluster" href="#panel-cluster" role="tab" aria-controls="panel-cluster" aria-selected="false" data-settings-tab="cluster">{{ icon('router') }}Кластер</a>
+<a class="settings-tab" id="tab-system" href="#panel-system" role="tab" aria-controls="panel-system" aria-selected="false" data-settings-tab="system">{{ icon('sliders') }}Система</a>
+</div>
+<div class="settings-content">
+<form method="post" id="settings-form">
+<section class="settings-panel" id="panel-monitoring" role="tabpanel" aria-labelledby="tab-monitoring" tabindex="0" data-settings-panel="monitoring">
+<div class="settings-section-head"><h2>Мониторинг</h2><p>Опрос свичей, события, зависимости и метрики портов.</p></div>
+<div class="grid2"><div class="card"><h3 class="h">{{ icon('activity') }}Мониторинг</h3>
+<label>Интервал проверки, сек (не меньше 5)</label><input type="number" name="interval" value="{{ s.interval }}">
+<label>Порог: неудачных проверок подряд до «упал»</label><input type="number" name="threshold" value="{{ s.threshold }}">
+<small>Одиночная потеря пакета не вызывает тревогу. Тот же порог подтверждает падение и подъём портов.</small>
+<label class="chk"><input type="checkbox" name="notify_up" {% if s.notify_up == '1' %}checked{% endif %}> Сообщать о восстановлении</label>
+<label class="chk"><input type="checkbox" name="snmp_strict" {% if s.snmp_strict == '1' %}checked{% endif %}> Если SNMP не отвечает — считать свич недоступным (даже при ping)</label>
+<small>Выключено: свич с ответом на ping, но без SNMP остаётся «Работает» с пометкой «⚠ SNMP».</small>
+<label class="chk"><input type="checkbox" name="mac_history" {% if s.mac_history == '1' %}checked{% endif %}> Помнить, какие клиенты были на портах (история MAC)</label>
+<label>Читать таблицу MAC со свичей каждые, сек (не меньше 30)</label><input type="number" name="mac_refresh" value="{{ s.mac_refresh }}">
+<small>Отключённый клиент остаётся в истории порта 90 дней — видно, кто и когда пропал. Порты с большим числом MAC (аплинки) не запоминаются.</small>
+<hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
+<p style="margin:0"><b>Контроль опроса:</b>
+{% if not monitor.primary and cluster_enabled %}<span class="pill unknown">пауза на standby</span>
+{% elif monitor.stale %}<span class="pill down">завис</span>
+{% elif monitor.running %}<span class="pill up">выполняется</span>
+{% else %}<span class="pill up">работает</span>{% endif %}</p>
+<small>Порог: {{ monitor.limit_sec }} с{% if monitor.last_cycle %} · последний успешный цикл: {{ monitor.last_cycle }}{% endif %}{% if monitor.running %} · текущий: {{ monitor.current_cycle_age_sec }} с{% endif %}. На primary зависший опрос делает readiness-check неуспешным для keepalived.</small>
+{% if monitor.last_error %}<p class="dn"><b>Последняя ошибка цикла:</b> {{ monitor.last_error }}</p>{% endif %}
+</div>
+<div class="card"><h3 class="h">{{ icon('activity') }}Зависимости и история</h3>
+<label class="chk"><input type="checkbox" name="parent_suppress" {% if s.parent_suppress == '1' %}checked{% endif %}> Подавлять тревоги о детях, когда упал родитель</label>
+<small>Если родительский свич в статусе «down», падения его дочерних не алертятся — пишутся в журнал с пометкой «родитель недоступен». Дерево зависимостей задаётся в карточке свича (поле «Родительский свич»).</small>
+<label class="chk"><input type="checkbox" name="uptime_track" {% if s.uptime_track == '1' %}checked{% endif %}> Писать историю доступности для графиков</label>
+<label>Разрешение истории, минут (не чаще)</label><input type="number" name="uptime_resolution" value="{{ s.uptime_resolution }}" min="1">
+<small>Хранится 35 дней. На странице «Изменить свич» — SVG-график доступности и задержки ping за 30 дней.</small>
+</div></div>
+<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('activity') }}Новые устройства и петли</h3>
+<p class="muted" style="margin-top:0">Тревоги в Telegram о несанкционированных подключениях и проблемах в сети.</p>
+<div class="grid2"><div>
+<label class="chk"><input type="checkbox" name="notify_new_device" {% if s.notify_new_device == '1' %}checked{% endif %}> Уведомлять о новых MAC на портах</label>
+<label class="chk"><input type="checkbox" name="notify_moved_device" {% if s.notify_moved_device == '1' %}checked{% endif %}> Уведомлять о переездах MAC между портами</label>
+<label>MAC считается «новый», если не появлялся последние, часов</label><input type="number" name="new_device_quiet_h" value="{{ s.new_device_quiet_h }}">
+<label>Не чаще раза в N минут на свич (от переездов)</label><input type="number" name="moved_device_quiet_m" value="{{ s.moved_device_quiet_m }}">
+</div><div>
+<label class="chk"><input type="checkbox" name="loop_detect" {% if s.loop_detect == '1' %}checked{% endif %}> Искать петли по «прыгающим» MAC</label>
+<label>Окно детекции, минут (не меньше 5)</label><input type="number" name="loop_window_min" value="{{ s.loop_window_min }}">
+<label>Переключений между портами за окно = подозрение</label><input type="number" name="loop_jumps" value="{{ s.loop_jumps }}">
+<label>Не чаще раза в N часов на свич (от петель)</label><input type="number" name="loop_quiet_h" value="{{ s.loop_quiet_h }}">
+</div></div>
+<small>Все события попадают в <a href="{{ url_for('events') }}">журнал</a> и на отдельную <a href="{{ url_for('loops') }}">страницу петель</a>.</small>
+</div>
+<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('gauge') }}Трафик и ошибки на портах</h3>
+<p class="muted" style="margin-top:0">Счётчики ifInOctets/ifOutOctets, ifInErrors/ifOutErrors, ifInDiscards/ifOutDiscards. Для SNMP v2c используются 64-битные HC-счётчики.</p>
+<div class="grid2"><div>
+<label class="chk"><input type="checkbox" name="port_counters" {% if s.port_counters == '1' %}checked{% endif %}> Собирать счётчики на контролируемых портах</label>
+<label>Тревога, если новых ошибок за цикл больше</label><input type="number" name="port_err_threshold" value="{{ s.port_err_threshold }}">
+</div><div>
+<label>Предупреждение при загрузке от N% от ifSpeed</label><input type="number" name="port_speed_alert" value="{{ s.port_speed_alert }}" min="50" max="99">
+<small>Только для поднятых портов из списка «Следить».</small>
+</div></div>
+</div>
+</section>
+<section class="settings-panel" id="panel-notifications" role="tabpanel" aria-labelledby="tab-notifications" tabindex="0" data-settings-panel="notifications">
+<div class="settings-section-head"><h2>Уведомления</h2><p>Telegram, команды бота, ежедневные отчёты и проверка доставки.</p></div>
+<div class="grid2"><div class="card"><h3 class="h">{{ icon('send') }}Telegram</h3>
+<label>Токен бота</label><input name="tg_token" value="{{ tg_mask }}" placeholder="123456:ABC-DEF..." autocomplete="off">
+<label>Chat ID</label><input name="tg_chat" value="{{ s.tg_chat }}" placeholder="123456789 или -1001234567890">
+<label>Прокси для отправки в Telegram</label>
+<input name="tg_proxy" value="{{ s.tg_proxy }}" placeholder="socks5://user:pass@host:1080" autocomplete="off">
+<small>Форматы: <code>http://host:port</code>, <code>https://host:port</code>, <code>socks5://user:pass@host:port</code>. Пусто — без прокси.</small>
+</div>
+
+<div class="card"><h3 class="h">{{ icon('bell') }}Проверка Telegram</h3>
+<p class="muted" style="margin-top:0">Сначала сохраните настройки.</p>
+<button type="submit" form="settings-test-form" class="btn">{{ icon('send') }} Отправить тестовое сообщение</button>
+<button type="submit" form="settings-chats-form" class="btn">{{ icon('search') }} Найти Chat ID</button>
+<p><small>Чтобы найти Chat ID, сначала напишите боту сообщение (в группе — добавьте бота и напишите там).</small></p>
+{% if pending %}<p>В очереди на отправку: <b>{{ pending }}</b> (уйдут, когда Telegram станет доступен)</p>{% endif %}
+{% if last_error %}<p class="dn">Последняя ошибка отправки: {{ last_error }}</p>{% endif %}</div>
+</div>
+<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('bell') }}Telegram-бот и ежедневный отчёт</h3>
+<label class="chk"><input type="checkbox" name="tg_bot_enabled" {% if s.tg_bot_enabled == '1' %}checked{% endif %}> Принимать команды бота в Telegram</label>
+<small>Команды: <code>/status</code> — сводка, <code>/down</code> — упавшие, <code>/find MAC</code> — поиск, <code>/help</code> — подсказка.</small>
+<label>Частота polling getUpdates, сек</label><input type="number" name="tg_bot_poll" value="{{ s.tg_bot_poll }}" min="2">
+<label>Разрешённые chat_id (через запятую, пусто = как tg_chat)</label><input name="tg_bot_allowed" value="{{ s.tg_bot_allowed }}" placeholder="123456,-1009876543">
+<label class="chk"><input type="checkbox" name="daily_report" {% if s.daily_report == '1' %}checked{% endif %}> Ежедневный отчёт в Telegram</label>
+<label>Час отправки (0-23)</label><input type="number" name="daily_report_hour" value="{{ s.daily_report_hour }}" min="0" max="23">
+<small>Сводка: что падало, нестабильные порты, новые устройства, доступность &lt; 99%. <a href="{{ url_for('daily_preview') }}" target="_blank">Предпросмотр сейчас</a>.</small>
+</div>
+</section>
+<section class="settings-panel" id="panel-integrations" role="tabpanel" aria-labelledby="tab-integrations" tabindex="0" data-settings-panel="integrations">
+<div class="settings-section-head"><h2>Интеграции</h2><p>Данные MikroTik и мгновенные SNMP Traps от оборудования.</p></div>
+<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('router') }}MikroTik — IP и имена клиентов</h3>
+<p class="muted" style="margin-top:0">Свич знает MAC-адреса на портах, а MikroTik (ARP + DHCP) подсказывает, какому IP и имени принадлежит каждый MAC.
+Они показываются на странице «Порты».</p>
+<label class="chk" style="margin:0 0 6px"><input type="checkbox" name="mt_enabled" {% if s.mt_enabled == '1' %}checked{% endif %}> Включить интеграцию</label>
+<div class="grid2"><div>
+<label>Адрес MikroTik</label><input name="mt_host" value="{{ s.mt_host }}" placeholder="192.168.1.1" autocomplete="off">
+<label>Порт API</label><input type="number" name="mt_port" value="{{ s.mt_port }}">
+<label class="chk"><input type="checkbox" name="mt_tls" {% if s.mt_tls == '1' %}checked{% endif %}> TLS (api-ssl, обычно порт 8729)</label>
+</div><div>
+<label>Пользователь</label><input name="mt_user" value="{{ s.mt_user }}" placeholder="monitor" autocomplete="off">
+<label>Пароль</label><input type="password" name="mt_pass" value="{{ mt_mask }}" autocomplete="new-password">
+<label>Обновлять данные, сек (не меньше 15)</label><input type="number" name="mt_refresh" value="{{ s.mt_refresh }}">
+<label>Кодировка русского текста на роутере</label>
+<select name="mt_encoding">{% for v, t in mt_encs %}<option value="{{ v }}" {% if s.mt_encoding == v %}selected{% endif %}>{{ t }}</option>{% endfor %}</select>
+</div></div>
+<p><button class="btn" formaction="{{ url_for('settings_mt_test') }}">{{ icon('activity') }} Сохранить MikroTik и проверить подключение</button></p>
+<small>Рекомендуем отдельного пользователя только на чтение: <code>/user add name=monitor group=read password=...</code>.
+Включите API: <code>/ip service enable api</code> и ограничьте доступ адресом этого сервера (<code>/ip service set api address=…</code>). Нужен RouterOS 6.x или 7.x.</small>
+{% if mt_last %}<p style="margin-bottom:0">Последнее обновление: <b>{{ mt_last }}</b></p>{% endif %}
+{% if mt_err %}<p class="dn" style="margin-bottom:0">Ошибка: {{ mt_err }}</p>{% endif %}</div>
+<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('bell') }}SNMP Traps (мгновенные уведомления от свичей)</h3>
+<p class="muted" style="margin-top:0">Свичи сами присылают trap при падении/поднятии порта, перезагрузке, ошибке SNMP-аутентификации.
+Приложение слушает UDP/{{ trap_port }} и сразу алертит в Telegram — не дожидаясь следующего цикла опроса (по умолчанию 30 с).</p>
+<div class="grid2"><div>
+<p style="margin-top:0"><b>Статус приёмника:</b>
+{% if trap_stats.started %}<span class="pill up">слушает UDP/{{ trap_port }} с {{ trap_stats.started }}</span>
+{% else %}<span class="pill unknown">не запущен (ждёт привязки порта)</span>{% endif %}</p>
+<p><b>Получено traps:</b> {{ trap_stats.count }}{% if trap_stats.last_ts %}<br>Последний: {{ trap_stats.last_ts }} от {{ trap_stats.last_src }} ({{ trap_stats.last_kind }}){% endif %}</p>
+</div><div>
+<small><b>Что включить на свиче (пример для D-Link DGS-1100):</b></small>
+<ul style="margin:6px 0 0 18px;padding:0;font-size:13px">
+<li>SNMP → Global State: <b>Enabled</b></li>
+<li>Trap → Global State: <b>Enabled</b></li>
+<li>Trap Destination IP: <b>{{ request.host.split(':')[0] if request.host else 'IP этого сервера' }}</b>, community = как у свича (обычно <code>public</code>)</li>
+<li>Отметить: <b>Port Link Up</b>, <b>Port Link Down</b>, <b>Coldstart</b>, <b>Warmstart</b>, <b>SNMP Authentication Trap</b></li>
+</ul>
+<small>На Linux-сервере: в systemd-unit должна быть capability <code>CAP_NET_BIND_SERVICE</code> (порт 162 &lt; 1024). install.sh добавляет её автоматически. Если порт занят snmpd — используйте <code>SNMP_TRAP_PORT=1162</code> + iptables redirect.</small>
+</div></div>
+</div>
+</section>
+<section class="settings-panel" id="panel-cluster" role="tabpanel" aria-labelledby="tab-cluster" tabindex="0" data-settings-panel="cluster">
+<div class="settings-section-head"><h2>Кластер</h2><p>Роль текущего узла, состояние репликации и контролируемый switchover.</p></div>
+<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('router') }}Кластер (active-passive HA)</h3>
+<p class="muted" style="margin-top:0">У каждого узла своя локальная SQLite-БД. keepalived назначает primary вместе с VIP, а standby получает согласованные снимки БД по HTTP(S). NFS и sshfs не нужны.</p>
+<div class="grid2"><div>
+<p style="margin-top:0"><b>Этот узел:</b> <code>{{ cluster_node_id }}</code>
+{% if not cluster_enabled %}<span class="pill unknown">SINGLE</span>
+{% elif cluster_am_primary %}<span class="pill up">PRIMARY</span>
+{% else %}<span class="pill unknown">STANDBY / READ-ONLY</span>{% endif %}</p>
+{% if not cluster_enabled %}
+<div class="cluster-enable-actions">
+<button type="button" class="btn primary" id="cluster-enable-open" aria-expanded="false" aria-controls="cluster-enable-form">{{ icon('router') }} Перейти в режим кластера</button>
+<p><small class="muted">Текущий сервер станет primary. Потребуется свободный VIP; после настройки можно подключить standby.</small></p>
+</div>
+<div class="cluster-enable-form" id="cluster-enable-form"{% if cluster_enable.state not in ('queued','running') %} hidden{% endif %}>
+<div class="row2"><div><label for="cluster-vip">VIP кластера *</label><input id="cluster-vip" inputmode="decimal" placeholder="192.168.10.100" autocomplete="off"></div>
+<div><label for="cluster-prefix">Маска, бит</label><input id="cluster-prefix" type="number" min="1" max="32" value="24"></div></div>
+<div class="row2"><div><label for="cluster-interface">Сетевой интерфейс</label><input id="cluster-interface" placeholder="автоматически" autocomplete="off"></div>
+<div><label for="cluster-peer">IP standby-узла</label><input id="cluster-peer" inputmode="decimal" placeholder="можно указать позже" autocomplete="off"></div></div>
+<input id="cluster-vrid" type="hidden" value="51">
+<small class="muted">Секреты будут созданы или взяты из <code>/etc/switch-monitor.env</code> и не появятся в браузере. Служба перезапустится автоматически.</small>
+<div class="cluster-enable-buttons"><button type="button" class="btn primary" id="cluster-enable-submit"{% if not cluster_enable.available %} disabled{% endif %}>{{ icon('save') }} Включить primary</button>
+<button type="button" class="btn" id="cluster-enable-cancel">Отмена</button></div>
+<p class="cluster-enable-status" id="cluster-enable-status" role="status" aria-live="polite" hidden></p>
+{% if not cluster_enable.available %}<p class="dn"><small>Для активации кнопки один раз обновите установку новым <code>install.sh</code>: он установит защищённый системный помощник.</small></p>{% endif %}
+</div>
+<script>
+(function(){
+var openBtn=document.getElementById('cluster-enable-open'),panel=document.getElementById('cluster-enable-form');
+var submit=document.getElementById('cluster-enable-submit'),cancel=document.getElementById('cluster-enable-cancel');
+var statusEl=document.getElementById('cluster-enable-status'),available={{ cluster_enable.available|tojson }},busy=false;
+var enableUrl={{ url_for('api_cluster_enable')|tojson }},statusUrl={{ url_for('api_cluster_enable_status')|tojson }};
+function showStatus(text,error){statusEl.textContent=text;statusEl.hidden=!text;statusEl.classList.toggle('error',!!error);}
+function setBusy(on){busy=on;submit.disabled=on||!available;openBtn.disabled=on;cancel.disabled=on;panel.querySelectorAll('input').forEach(function(el){el.disabled=on;});}
+function poll(attempt){
+ if(attempt>150){showStatus('Операция выполняется слишком долго. Проверьте состояние служб и повторите запрос.',true);setBusy(false);return;}
+ fetch(statusUrl,{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+  showStatus(d.message||'Настройка продолжается…',d.state==='error');
+  if(d.state==='error'){setBusy(false);return;}
+  if(d.state==='success'){showStatus((d.message||'Кластер включён.')+' Страница обновится автоматически.');setTimeout(function(){location.reload();},8000);return;}
+  setTimeout(function(){poll(attempt+1);},2000);
+ }).catch(function(){showStatus('Служба перезапускается. Жду восстановления соединения…');setTimeout(function(){poll(attempt+1);},2000);});
+}
+openBtn.addEventListener('click',function(){panel.hidden=false;openBtn.setAttribute('aria-expanded','true');document.getElementById('cluster-vip').focus();});
+cancel.addEventListener('click',function(){if(busy)return;panel.hidden=true;openBtn.setAttribute('aria-expanded','false');openBtn.focus();});
+submit.addEventListener('click',function(){
+ var payload={vip:document.getElementById('cluster-vip').value,prefix:document.getElementById('cluster-prefix').value,
+  interface:document.getElementById('cluster-interface').value,peer_ip:document.getElementById('cluster-peer').value,
+  router_id:document.getElementById('cluster-vrid').value};
+ setBusy(true);showStatus('Передаю параметры системной службе…');
+ fetch(enableUrl,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
+ .then(function(r){return r.json();}).then(function(d){if(!d.ok)throw new Error(d.err||'запрос отклонён');showStatus(d.message);poll(0);})
+ .catch(function(e){showStatus(e.message||String(e),true);setBusy(false);});
+});
+{% if cluster_enable.state in ('queued','running') %}panel.hidden=false;openBtn.setAttribute('aria-expanded','true');setBusy(true);showStatus({{ cluster_enable.message|tojson }});poll(0);{% endif %}
+})();
+</script>
+{% endif %}
+{% if cluster_enabled %}<p><b>Узлов в кластере:</b> {{ cluster_nodes|length }}</p>{% endif %}
+{% if cluster_enabled and cluster_am_primary %}
+<div style="margin-top:8px"><button type="button" class="btn" id="switchover-btn">{{ icon('repeat') }} Переключить primary и VIP</button></div>
+<script>
+document.getElementById('switchover-btn').onclick=function(){
+ if(!confirm('Переключить primary и VIP на резервный узел?\\n\\nСначала будет проверен живой VRRP BACKUP и принудительно отправлен свежий снимок БД. При ошибке переключение отменяется.\\nЭтот узел временно перейдёт в FAULT. Автоматического возврата не будет (nopreempt).\\n\\nПродолжить?'))return;
+ var btn=this;btn.disabled=true;btn.textContent='переключаю…';
+ fetch('{{ url_for("api_cluster_switchover") }}',{method:'POST',credentials:'same-origin'})
+  .then(function(r){return r.json();})
+  .then(function(d){alert(d.ok?d.message:'Ошибка: '+(d.err||'неизвестно'));location.reload();})
+  .catch(function(e){alert('Ошибка: '+e);btn.disabled=false;btn.textContent='Переключить primary и VIP';});
+};
+</script>
+{% elif cluster_enabled %}
+<small class="muted">Standby доступен только для чтения. При получении роли VRRP MASTER он начнёт опрос с последней реплики.</small>
+{% endif %}
+</div><div>
+<small><b>Как настроить кластер:</b></small>
+<ul style="margin:6px 0 0 18px;padding:0;font-size:13px">
+<li>На первом сервере используйте кнопку «Перейти в режим кластера» или выполните <code>sudo bash install.sh master</code>; на резервном: <code>sudo bash install.sh slave IP_МАСТЕРА</code></li>
+<li>На обоих узлах должны совпадать <code>CLUSTER_SECRET</code>, логин и пароль веб-интерфейса; секреты primary хранятся в <code>/etc/switch-monitor.env</code> с доступом только для root</li>
+<li>Откройте между узлами TCP-порт приложения и VRRP (IP protocol 112), для доступа и traps используйте VIP</li>
+<li>Репликация — каждые {{ cluster_replication_interval }} сек; копия считается устаревшей после {{ cluster_replication_stale_after }} сек</li>
+<li>Плановый switchover отменяется без живого BACKUP, читаемой БД и свежей реплики; непосредственно перед ним выполняется принудительная синхронизация</li>
+<li>Аварийный failover возможен с последней доступной репликой; зависший опрос primary также уводит его в FAULT через readiness-check</li>
+</ul>
+</div></div>
+{% if cluster_enabled %}{% if cluster_am_primary %}<p><b>Репликация:</b> <span class="pill up">этот узел отдаёт снимки</span></p>
+{% elif cluster_replication.healthy %}<p><b>Репликация:</b> <span class="pill up">свежая</span> возраст {{ cluster_replication.age_sec }} с из {{ cluster_replication.max_age_sec }} с</p>
+{% else %}<p><b>Репликация:</b> <span class="pill down">устарела или отсутствует</span> плановый switchover на этот узел заблокирован</p>{% endif %}{% endif %}
+{% if cluster_replication.last_success %}<p><b>Последняя реплика:</b> {{ cluster_replication.last_success }}; {{ cluster_replication.bytes }} байт; применено снимков: {{ cluster_replication.snapshots }}</p>{% endif %}
+{% if cluster_replication.last_error %}<p class="dn"><b>Ошибка репликации:</b> {{ cluster_replication.last_error }}</p>{% endif %}
+{% if cluster_enabled and cluster_nodes %}
+<div class="scroll" style="margin-top:12px"><table><thead><tr><th>Узел</th><th>Хост</th><th>IP</th><th>Роль</th><th>БД</th><th>Реплика</th><th>Последний ответ</th><th>Возраст</th><th>Запущен</th></tr></thead><tbody>
+{% for n in cluster_nodes %}
+<tr{% if n.is_me %} style="font-weight:600"{% endif %}>
+<td><code>{{ n.node_id }}</code>{% if n.is_me %} <small class="muted">(этот)</small>{% endif %}</td>
+<td>{{ n.hostname }}</td>
+<td class="mono">{{ n.ip }}</td>
+<td>{% if n.is_primary and n.alive %}<span class="pill up">PRIMARY</span>{% elif n.alive and n.vrrp_role == 'BACKUP' %}<span class="pill unknown">standby</span>{% elif n.alive %}<span class="pill down">{{ n.vrrp_role }}</span>{% else %}<span class="pill down">недоступен</span>{% endif %}</td>
+<td>{% if n.db_ready %}<span class="pill up">готова</span>{% else %}<span class="pill down">ошибка</span>{% endif %}</td>
+<td>{% if n.is_primary %}<span class="muted">—</span>{% elif n.replication.healthy %}<span class="pill up">свежая</span>{% else %}<span class="pill down">устарела</span>{% endif %}</td>
+<td class="mono">{{ n.last_heartbeat or '—' }}</td>
+<td class="mono">{% if n.age_sec >= 0 %}{{ n.age_sec }} с{% else %}—{% endif %}</td>
+<td class="mono">{{ n.started_at or '—' }}</td>
+</tr>
+{% if n.error %}<tr><td colspan="9" class="dn">{{ n.error }}</td></tr>{% endif %}
+{% endfor %}</tbody></table></div>
+<small>Роль primary определяется только keepalived, а не записью в БД. При недоступности primary standby сохраняет последнюю локальную реплику и может принять VIP.</small>
+{% elif not cluster_enabled %}
+<p class="muted">Кластер выключен. Для одиночного узла репликация и VRRP не требуются.</p>
+{% endif %}
+</div>
+</section>
+</form>
+<section class="settings-panel" id="panel-system" role="tabpanel" aria-labelledby="tab-system" tabindex="0" data-settings-panel="system">
+<div class="settings-section-head"><h2>Система</h2><p>Обновления, обслуживание SQLite, резервные копии и перенос конфигурации.</p></div>
+<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('refresh') }}Обновление через Git</h3>
+<div class="grid2"><div>
+<label class="chk"><input type="checkbox" name="auto_update" form="settings-form" {% if s.auto_update == '1' %}checked{% endif %}> Автоматически проверять и применять обновления</label>
+<label>Интервал проверки, часов (не меньше 1)</label><input type="number" name="update_check_interval_h" form="settings-form" value="{{ s.update_check_interval_h }}" min="1">
+<small>Primary последовательно обновляет все standby, проверяет их перезапуск и коммит, затем обновляет себя. Перед изменением кода каждый узел создаёт копию БД. После обновления доступен откат всего кластера.<br>Для публичного HTTPS-репозитория токен не нужен. Перед применением показываются коммиты и изменённые файлы.</small>
+</div><div id="gitinfo">
+<small class="muted">Загрузка информации о репозитории…</small>
+</div></div></div>
+<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('activity') }}Обслуживание SQLite</h3>
+<div class="grid2"><div>
+{% if db.ok %}
+<p style="margin-top:0"><b>База:</b> {{ db.db_human }} · <b>WAL:</b> {{ db.wal_human }} · <b>вместе:</b> {{ db.total_human }}</p>
+<p><b>Страниц:</b> {{ db.page_count }} · <b>свободных:</b> {{ db.freelist_count }} ({{ db.free_human }})</p>
+{% else %}<p class="dn">Не удалось прочитать состояние БД: {{ db.error }}</p>{% endif %}
+{% if db.last_success %}<p><b>Последнее успешное обслуживание:</b> {{ db.last_success }} ({{ db.last_duration_sec }} с)</p>{% endif %}
+{% if db.last_vacuum %}<p><b>Последний VACUUM:</b> {{ db.last_vacuum }}</p>{% endif %}
+{% if db.last_error %}<p class="dn"><b>Ошибка обслуживания:</b> {{ db.last_error }}</p>{% endif %}
+<p id="db-maintenance-status" class="dn" style="margin-bottom:0"></p>
+</div><div>
+<small>Автоматически на primary раз в {{ db_maintenance_interval // 3600 }} ч: проверка целостности, очистка устаревших событий, <code>PRAGMA optimize</code> и усечение WAL. Автоматический <code>VACUUM</code> не выполняется.</small>
+{% if cluster_am_primary %}
+<div class="toolbar2" style="margin-top:12px">
+<button type="button" class="btn db-maintenance-btn" data-vacuum="0">{{ icon('refresh') }} Оптимизировать сейчас</button>
+<button type="button" class="btn danger db-maintenance-btn" data-vacuum="1">{{ icon('activity') }} Выполнить VACUUM</button>
+</div>
+<small>Перед <code>VACUUM</code> автоматически создаётся ручная копия <code>pre-vacuum</code>. Операция может временно блокировать запись в БД.</small>
+{% else %}<p><small>Standby показывает локальную БД только для чтения. Обслуживание запускается на primary.</small></p>{% endif %}
+</div></div></div>
+<script>
+(function(){
+ var buttons=document.querySelectorAll('.db-maintenance-btn');
+ buttons.forEach(function(btn){btn.onclick=function(){
+  var vacuum=this.getAttribute('data-vacuum')==='1';
+  if(vacuum&&!confirm('Выполнить VACUUM локальной базы?\\n\\nСначала будет создана резервная копия pre-vacuum. Во время операции запись в БД может быть временно заблокирована.'))return;
+  buttons.forEach(function(b){b.disabled=true;});
+  var status=document.getElementById('db-maintenance-status');status.textContent='';
+  this.textContent=vacuum?'выполняю VACUUM…':'оптимизирую…';
+  fetch('{{ url_for("api_db_maintenance") }}',{method:'POST',credentials:'same-origin',
+   headers:{'Content-Type':'application/json'},body:JSON.stringify({vacuum:vacuum})})
+   .then(function(r){return r.json();})
+   .then(function(d){
+    if(d.ok){alert(d.message);location.reload();return;}
+    status.textContent=d.err||'Неизвестная ошибка';alert(status.textContent);
+    buttons.forEach(function(b){b.disabled=false;});btn.textContent=vacuum?'Выполнить VACUUM':'Оптимизировать сейчас';
+   }).catch(function(e){status.textContent='Ошибка запроса: '+e;alert(status.textContent);
+    buttons.forEach(function(b){b.disabled=false;});btn.textContent=vacuum?'Выполнить VACUUM':'Оптимизировать сейчас';});
+ };});
+})();
+</script>
+
+<div class="grid2" style="margin-top:16px"><div class="card"><h3 class="h">{{ icon('repeat') }}Перенос конфигурации</h3>
+<p class="muted" style="margin-top:0">Список свичей и настройки можно перенести на другой сервер.</p>
+<form method="get" action="{{ url_for('config_export') }}">
+<label class="chk" style="margin-top:0"><input type="checkbox" name="settings" value="1"> Включить токен бота, Chat ID, прокси и пароль MikroTik</label>
+<button class="btn">{{ icon('download') }} Скачать конфигурацию</button> <small>Файл содержит токен — храните его в безопасном месте.</small></form>
+<hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+<form method="post" action="{{ url_for('config_import') }}" enctype="multipart/form-data"
+ onsubmit="return this.mode.value!=='replace'||confirm('Все текущие свичи будут удалены и заменены данными из файла. Продолжить?')">
+<input type="file" name="file" accept=".json,application/json" required>
+<label class="chk"><input type="radio" name="mode" value="merge" checked> Добавить к существующим (повторы по адресу пропускаются)</label>
+<label class="chk" style="margin-top:0"><input type="radio" name="mode" value="replace"> Заменить все свичи данными из файла</label>
+<label class="chk" style="margin-top:0"><input type="checkbox" name="with_settings" value="1"> Загрузить также настройки Telegram и мониторинга</label>
+<button class="btn primary">{{ icon('upload') }} Загрузить конфигурацию</button></form></div>
+<div class="card"><h3 class="h">{{ icon('save') }}Резервные копии и восстановление</h3>
+<p class="muted" style="margin-top:0">Автоматические и ручные снимки всей БД, скачивание архивов и восстановление с обязательной спасательной копией.</p>
+<a class="btn primary" href="{{ url_for('backups_page') }}">{{ icon('save') }} Открыть резервные копии</a>
+</div>
+</div>
+</section>
+</div></div>
+<form method="post" action="{{ url_for('settings_test') }}" id="settings-test-form"></form>
+<form method="post" action="{{ url_for('settings_chats') }}" id="settings-chats-form"></form>
+<script>
+(function(){
+ var tabs=Array.from(document.querySelectorAll('[data-settings-tab]'));
+ var panels=Array.from(document.querySelectorAll('[data-settings-panel]'));
+ if(!tabs.length)return;
+ var current='monitoring';
+ function activate(key,updateHash){
+  if(!panels.some(function(p){return p.getAttribute('data-settings-panel')===key;}))key='monitoring';
+  current=key;
+  tabs.forEach(function(t){var on=t.getAttribute('data-settings-tab')===key;t.setAttribute('aria-selected',on?'true':'false');t.tabIndex=on?0:-1;});
+  panels.forEach(function(p){p.hidden=p.getAttribute('data-settings-panel')!==key;});
+  try{localStorage.setItem('sm_settings_section',key);}catch(e){}
+  if(updateHash)history.replaceState(null,'','#panel-'+key);
+ }
+ tabs.forEach(function(tab,index){
+  tab.addEventListener('click',function(e){e.preventDefault();activate(tab.getAttribute('data-settings-tab'),true);});
+  tab.addEventListener('keydown',function(e){
+   var next=null;
+   if(e.key==='ArrowRight'||e.key==='ArrowDown')next=(index+1)%tabs.length;
+   else if(e.key==='ArrowLeft'||e.key==='ArrowUp')next=(index+tabs.length-1)%tabs.length;
+   else if(e.key==='Home')next=0;else if(e.key==='End')next=tabs.length-1;else return;
+   e.preventDefault();var key=tabs[next].getAttribute('data-settings-tab');activate(key,true);tabs[next].focus();
+  });
+ });
+ var hash=location.hash.replace('#panel-',''),saved='';
+ try{saved=localStorage.getItem('sm_settings_section')||'';}catch(e){}
+ activate(hash||saved||'monitoring',false);
+ window.addEventListener('hashchange',function(){activate(location.hash.replace('#panel-',''),false);});
+ var form=document.getElementById('settings-form');
+ form.addEventListener('invalid',function(e){
+  var panel=e.target.closest('[data-settings-panel]');
+  if(panel)activate(panel.getAttribute('data-settings-panel'),true);
+ },true);
+ form.addEventListener('submit',function(){try{localStorage.setItem('sm_settings_section',current);}catch(e){}});
+})();
+</script>
+<script>
+// Git-обновление: неинтерактивная проверка и предпросмотр точного коммита
+(function(){
+ var box=document.getElementById('gitinfo');
+ if(!box)return;
+ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+ function bindCheck(){var b=document.getElementById('checkupdate');if(b)b.onclick=load;}
+ function load(){
+  box.innerHTML='<small class="muted">Проверяю репозиторий и готовлю предпросмотр…</small>';
+  fetch('{{ url_for("api_update") }}',{credentials:'same-origin',cache:'no-store'})
+   .then(function(r){return r.json();}).then(render)
+   .catch(function(e){box.innerHTML='<p class="update-error">Не удалось получить информацию: '+esc(e)+'</p>'
+    +'<button type="button" class="btn" id="checkupdate">Повторить</button>';bindCheck();});
+ }
+ function render(d){
+  var r=d.repo||{};
+  if(!r.is_repo){box.innerHTML='<small class="muted">Не git-репозиторий. Запустите установщик и укажите публичный HTTPS URL — токен не потребуется.</small>';return;}
+  var h='<small><b>Ветка:</b> '+esc(r.branch)+'<br><b>Текущий коммит:</b> <code>'+esc(r.commit)+'</code>';
+  if(r.remote)h+='<br><b>Репозиторий:</b> '+esc(r.remote);
+  h+='<br><span class="muted">Проверка не изменяет файлы и не запрашивает токен.</span>';
+  if(r.dirty)h+='<br><span class="dn">⚠ Локальные изменения: '+r.dirty_files.length+' файлов. Обновление заблокировано.</span>';
+  h+='</small>';
+  if(d.available){
+   var commits=d.commit_details||[],files=d.files||[];
+   h+='<div class="update-preview"><h4>Доступно обновление: '+esc(d.local)+' → '+esc(d.remote)+'</h4>'
+    +'<p style="margin:0 0 10px"><b>Новых коммитов:</b> '+d.commits_behind+' · <b>изменится файлов:</b> '+d.files_count+'</p>';
+   if(d.diffstat)h+='<p class="muted" style="margin:0 0 10px">'+esc(d.diffstat)+'</p>';
+   h+='<div class="update-preview-grid"><div><b>Что нового</b><ul class="update-list">';
+   commits.forEach(function(c){h+='<li><code>'+esc(c.short)+'</code> '+esc(c.subject)
+    +(c.date?'<br><small class="muted">'+esc(c.date.slice(0,10))+'</small>':'')+'</li>';});
+   h+='</ul>';
+   if(d.commits_truncated)h+='<small class="muted">Ещё коммитов: '+d.commits_truncated+'</small>';
+   h+='</div><div><b>Изменённые файлы</b><ul class="update-list">';
+   files.forEach(function(f){var label=f.old_path?esc(f.old_path)+' → '+esc(f.path):esc(f.path);
+    h+='<li><span class="update-file-status">'+esc(f.status)+'</span><code>'+label+'</code></li>';});
+   h+='</ul>';
+   if(d.files_truncated)h+='<small class="muted">Ещё файлов: '+d.files_truncated+'</small>';
+   h+='</div></div>';
+   if(d.requirements_changed)h+='<p class="update-warning">Изменится requirements.txt — перед перезапуском будут обновлены зависимости.</p>';
+   if(d.installer_files&&d.installer_files.length)h+='<p class="update-warning">Изменятся системные файлы: '+esc(d.installer_files.join(', '))
+    +'. После обновления повторно запустите install.sh, чтобы применить настройки systemd и root-помощника.</p>';
+   h+='<div class="update-actions"><button type="button" class="btn primary" id="applyupdate"'
+    +(r.dirty?' disabled title="Сначала разберите локальные изменения"':'')+'>Обновить до '+esc(d.remote)+'</button>'
+    +'<button type="button" class="btn" id="checkupdate">Проверить снова</button></div></div>';
+  }else if(d.up_to_date){
+   h+='<p style="margin:8px 0"><span class="pill up">актуально</span> коммит '+esc(d.commit)+'</p>'
+    +'<button type="button" class="btn" id="checkupdate">Проверить снова</button>';
+  }else if(d.err){
+   h+='<p class="update-error">'+esc(d.err)+'</p>';
+   if(/terminal prompts disabled|authentication|could not read|access denied/i.test(d.err))h+='<small class="muted">Для публичного GitHub проверьте HTTPS URL и доступ к сети. Приложение не запрашивает и не сохраняет токен.</small>';
+   h+='<div class="update-actions"><button type="button" class="btn" id="checkupdate">Повторить</button></div>';
+  }
+  if(r.rollback&&r.rollback.available)h+='<p style="margin:10px 0 0"><button type="button" class="btn danger" id="rollbackupdate">Откатить все узлы к '+esc(r.rollback.previous_short)+'</button></p>';
+  box.innerHTML=h;
+  var applyBtn=document.getElementById('applyupdate');
+  if(applyBtn)applyBtn.onclick=function(){
+   if(!confirm('Применить показанный коммит '+d.remote+' ко всем узлам?\\n\\nИзменится файлов: '+d.files_count
+    +'. Сначала обновятся standby, затем primary. Каждый узел создаст резервную копию БД.'))return;
+   applyBtn.disabled=true;applyBtn.textContent='обновляю…';
+   fetch('{{ url_for("api_update_apply") }}',{method:'POST',credentials:'same-origin',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({commit:d.remote_full})})
+    .then(function(r){return r.json();}).then(function(result){
+     if(result.ok){alert(result.message+'\\n\\nСтраница перезагрузится через 10 сек.');setTimeout(function(){location.reload();},10000);return;}
+     alert('Ошибка: '+(result.err||'неизвестно'));
+     if(result.preview_changed){load();return;}
+     applyBtn.disabled=false;applyBtn.textContent='Обновить до '+d.remote;
+    }).catch(function(e){alert('Ошибка: '+e);applyBtn.disabled=false;applyBtn.textContent='Обновить до '+d.remote;});
+  };
+  var rollbackBtn=document.getElementById('rollbackupdate');
+  if(rollbackBtn)rollbackBtn.onclick=function(){
+   if(!confirm('Откатить код всех узлов к предыдущему коммиту '+this.textContent.split(' ').pop()+'?\\n\\nКаждый узел создаст резервную копию БД. Сначала откатятся standby, затем primary.'))return;
+   rollbackBtn.disabled=true;rollbackBtn.textContent='откатываю…';
+   fetch('{{ url_for("api_update_rollback") }}',{method:'POST',credentials:'same-origin'})
+    .then(function(r){return r.json();})
+    .then(function(result){alert(result.ok?result.message:'Ошибка: '+(result.err||'неизвестно'));if(result.ok)setTimeout(function(){location.reload();},10000);else{rollbackBtn.disabled=false;rollbackBtn.textContent='Повторить откат';}})
+    .catch(function(e){alert('Ошибка: '+e);rollbackBtn.disabled=false;rollbackBtn.textContent='Повторить откат';});
+  };
+  bindCheck();
+ }
+ load();
+})();
+</script>
+{% endblock %}

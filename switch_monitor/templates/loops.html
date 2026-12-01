@@ -1,0 +1,23 @@
+{% extends "base.html" %}{% block body %}
+<div class="card"><h3 class="h">{{ icon('repeat') }}Подозрение на петли</h3>
+<p class="muted" style="margin-top:0">Показаны MAC, которые за последние {{ window_min }} минут мелькали на 2 и более портах одного свича.
+Это почти всегда признак петли в сети (дублирующий кабель, выключенный STP, кривой патч).</p>
+{% if rows %}
+<div class="scroll"><table><thead><tr><th>Свич</th><th>MAC / Клиент</th><th>Портов</th><th>Перемещений</th><th>Порты</th><th>Первый раз</th><th>Последний</th></tr></thead><tbody>
+{% for r in rows %}
+<tr>
+<td><a href="{{ url_for('edit', sid=r.switch_id) }}">{{ r.sw_name }}</a><div class="sub mono">{{ r.sw_ip }}</div></td>
+<td class="mono">{{ r.mac }}{% if r.client_ip or r.client_name or r.client_comment %}<div class="sub"><b>{{ r.client_ip or '' }}</b>{% if r.client_name %} {{ r.client_name }}{% endif %}{% if r.client_comment %} <small class="muted">{{ r.client_comment }}</small>{% endif %}</div>{% endif %}</td>
+<td><b>{{ r.ports_cnt }}</b></td>
+<td><b>{{ r.moves }}</b></td>
+<td class="mono">{{ r.ifxs }}</td>
+<td class="mono">{{ r.first_ts }}</td>
+<td class="mono">{{ r.last_ts }}</td>
+</tr>
+{% endfor %}</tbody></table></div>
+<small>Тревоги в Telegram приходят при ≥ {{ jumps }} перемещений за окно, не чаще раза в 6 часов на свич.</small>
+{% else %}
+<div class="empty">Петель за последние {{ window_min }} минут не обнаружено.</div>
+{% endif %}
+</div>
+{% endblock %}

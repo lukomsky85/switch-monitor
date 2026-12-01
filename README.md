@@ -140,6 +140,42 @@ gunicorn --config gunicorn.conf.py app:app
 
 > **Важно:** не используйте пароль по умолчанию `admin/admin` в рабочей сети. Задайте `WEB_PASS` и `SECRET_KEY` до запуска.
 
+## Структура проекта
+
+`app.py` остаётся совместимой точкой запуска, а реализация разделена на доменные модули пакета `switch_monitor`:
+
+```text
+switch-monitor/
+├── app.py                      # python app.py; экспортирует app для Gunicorn
+├── gunicorn.conf.py            # production worker и запуск фоновых задач
+├── install.sh                  # установка программы, пакета и шаблонов
+├── cluster_enable.py           # root-owned помощник включения HA
+├── requirements.txt
+└── switch_monitor/
+    ├── config.py               # переменные окружения, пути, лимиты, DEFAULTS
+    ├── extensions.py           # единый Flask-объект
+    ├── bootstrap.py            # подключение guards, Jinja и маршрутов
+    ├── state.py                # разделяемые примитивы состояния
+    ├── db.py                   # SQLite, миграции схемы и настройки
+    ├── security.py             # Basic auth и CSRF
+    ├── cluster.py              # HA, репликация и standby read-only
+    ├── backups.py              # создание и восстановление резервных копий
+    ├── updates.py              # Git-предпросмотр, обновление и откат
+    ├── snmp.py                 # BER, SNMP GET/GETNEXT/GETBULK и walk
+    ├── network.py              # FDB, клиенты, traps, MikroTik и Ubiquiti
+    ├── monitoring.py           # опрос устройств, порты и обслуживание БД
+    ├── topology.py             # зависимости, maintenance и uptime
+    ├── notifications.py        # очередь и доставка Telegram-уведомлений
+    ├── reports.py              # Telegram-бот, отчёты и обнаружение петель
+    ├── oui.py                  # определение производителя по OUI
+    ├── presentation.py         # иконки, события и Jinja-функции
+    ├── runtime.py              # однократный запуск фоновых потоков
+    ├── routes/                 # веб-маршруты по предметным областям
+    └── templates/              # файловые Jinja-шаблоны
+```
+
+Маршруты регистрируются на общем Flask-объекте без Blueprint-префиксов: существующие URL и имена endpoint'ов сохраняются. При ручном копировании или повторном запуске установщика нужно передавать репозиторий целиком, включая каталог `switch_monitor` с подкаталогами `routes` и `templates`; одного `app.py` недостаточно.
+
 ## Отказоустойчивый HA-кластер
 
 Switch Monitor использует схему **active-passive**:
@@ -165,7 +201,7 @@ NFS и sshfs для общей SQLite-базы не используются: у
 
 После подтверждения приложение показывает состояние операции, а системная служба устанавливает или настраивает `keepalived`, создаёт VRRP-конфигурацию, включает primary-режим и перезапускает Switch Monitor. Секреты не возвращаются в браузер: `CLUSTER_SECRET` и `VRRP_PASS` создаются или повторно используются из `/etc/switch-monitor.env`.
 
-> **Для существующей установки требуется одноразовая регистрация помощника.** Обычное Git-обновление меняет приложение, но не создаёт root-службы. Скачайте актуальные `app.py`, `install.sh` и `cluster_enable.py` в один каталог и запустите установщик в одиночном режиме с текущим портом:
+> **Для существующей установки требуется одноразовая регистрация помощника.** Обычное Git-обновление меняет приложение, но не создаёт root-службы. Скачайте актуальный репозиторий целиком, включая `app.py`, `install.sh`, `cluster_enable.py` и каталог `switch_monitor/`, затем запустите установщик в одиночном режиме с текущим портом:
 >
 > ```bash
 > sudo bash install.sh single 8080
@@ -278,6 +314,8 @@ For production deployments, Switch Monitor includes a Gunicorn configuration and
 Public HTTPS updates require no token and run without interactive Git prompts. Before applying an update, the dashboard previews the exact target commit, commit messages, changed files and diff summary, with dependency and installer warnings. Diverged branches are blocked instead of being merged automatically.
 
 A single node can become the cluster primary from **Settings → Cluster**. The setup form accepts a free VIP, prefix length, network interface and optional standby IP. A root-owned helper registered by the installer performs the system changes; the web application only submits a validated JSON request and never receives the generated cluster secrets. Existing installations must rerun the updated installer once in `single` mode with their current port to register this helper before the button becomes available.
+
+**Project structure:** `app.py` remains the compatible entry point, while the `switch_monitor` package separates configuration, SQLite, authentication, HA, backups, Git updates, SNMP, network integrations, monitoring, notifications, reports and runtime startup. Web handlers live in `switch_monitor/routes/`, and Jinja templates live in `switch_monitor/templates/`. Routes share one Flask object without Blueprint prefixes, preserving existing URLs and endpoint names. Copy or install the whole repository, including the package and both subdirectories; `app.py` alone is no longer sufficient.
 
 **Quick start:**
 

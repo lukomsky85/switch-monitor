@@ -1,0 +1,31 @@
+{% extends "base.html" %}{% block body %}
+<div class="card"><h3 class="h">{{ icon('search') }}Поиск устройства</h3>
+<form method="get" autocomplete="off">
+<div class="toolbar2"><input name="q" value="{{ q }}" placeholder="MAC, IP или имя — по всем свичам сразу" autofocus>
+<button type="submit" class="btn primary">{{ icon('search') }} Найти</button></div>
+<small>MAC можно вводить в любом формате: <code>AA:BB:CC:DD:EE:FF</code>, <code>aabbccddeeff</code>, <code>AA-BB-CC-DD-EE-FF</code>. IP и имя — поиск по подстроке (без учёта регистра).</small>
+</form></div>
+{% if err %}<p class="dn">Ошибка: {{ err }}</p>{% endif %}
+{% if q and not err %}
+<div class="card tablecard search-results"><h3 class="h">Результаты ({{ results|length }})</h3>
+{% if results %}
+<div class="scroll"><table><thead><tr><th>Свич</th><th>Порт</th><th>MAC</th><th>Производитель</th><th>Клиент (IP · имя · комментарий)</th><th>VLAN</th><th>Сейчас</th><th>История</th></tr></thead><tbody>
+{% for r in results %}
+<tr>
+<td><a href="{{ url_for('edit', sid=r.switch_id) }}">{{ r.sw_name or '—' }}</a><div class="sub mono">{{ r.sw_ip }}</div></td>
+<td class="mono">{{ r.if_index }}</td>
+<td class="mono">{{ r.mac }}</td>
+<td>{% if r.oui %}<b>{{ r.oui }}</b>{% else %}<span class="muted">—</span>{% endif %}</td>
+<td>{% if r.ip or r.name or r.comment %}<b>{{ r.ip or '' }}</b>{% if r.name %} <span>{{ r.name }}</span>{% endif %}{% if r.comment %} <small class="muted">{{ r.comment }}</small>{% endif %}{% else %}<span class="muted">—</span>{% endif %}</td>
+<td class="mono">{{ r.vlan or '—' }}</td>
+<td class="mono">{{ r.last_seen }}{% if r.first_seen and r.first_seen != r.last_seen %}<div class="sub muted">с {{ r.first_seen[:10] }}</div>{% endif %}</td>
+<td>{% if r.hist_cnt and r.hist_cnt > 1 %}<small class="muted">{{ r.hist_cnt }} записей<br>на {{ r.hist_sw }} свичах</small>{% else %}<span class="muted">—</span>{% endif %}</td>
+</tr>
+{% endfor %}</tbody></table></div>
+<small class="search-note">Показано только АКТУАЛЬНОЕ местоположение каждого устройства. Колонка «История» — сколько записей в прошлом. Для полной истории используйте страницу «Устройства».</small>
+{% else %}
+<div class="empty">Ничего не найдено. Проверьте написание или убедитесь, что история MAC включена в настройках.</div>
+{% endif %}
+</div>
+{% endif %}
+{% endblock %}

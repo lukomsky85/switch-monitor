@@ -1,0 +1,121 @@
+{% extends "base.html" %}{% block body %}
+<div class="clients-head">
+<div><div class="eyebrow">Адресная книга сети</div><div class="clients-title"><h1>Устройства</h1><span class="clients-total">{{ total }}</span></div>
+<p>MAC-адреса, IP, имена и комментарии клиентов. Данные MikroTik можно дополнять вручную.</p></div>
+<div class="clients-actions">
+<a class="btn" href="#import" data-client-panel="import">{{ icon('upload') }} Импорт CSV</a>
+<a class="btn primary" href="#addform" data-client-panel="addform">{{ icon('plus') }} Добавить устройство</a>
+</div></div>
+<div class="client-metrics" role="group" aria-label="Фильтр устройств">
+<button type="button" class="client-metric on" data-client-filter="all" aria-pressed="true"><span><b>Всего</b><small>вся адресная книга</small></span><strong>{{ stats.all }}</strong></button>
+<button type="button" class="client-metric" data-client-filter="with_ip" aria-pressed="false"><span><b>С IP-адресом</b><small>можно искать по IP</small></span><strong>{{ stats.with_ip }}</strong></button>
+<button type="button" class="client-metric" data-client-filter="named" aria-pressed="false"><span><b>С именем</b><small>заполнено название</small></span><strong>{{ stats.named }}</strong></button>
+<button type="button" class="client-metric" data-client-filter="unnamed" aria-pressed="false"><span><b>Без имени</b><small>требуют описания</small></span><strong>{{ stats.unnamed }}</strong></button>
+</div>
+<section class="clients-directory" aria-labelledby="clients-list-title">
+<div class="clients-list-head"><div><h2 id="clients-list-title">Каталог устройств</h2><span class="muted" id="clients-visible"></span></div>
+<span class="update-state" id="client-feedback" role="status" aria-live="polite">Нажмите на заголовок столбца для сортировки</span></div>
+<div class="client-controls">
+<label class="search-box" for="cq">{{ icon('search') }}<input type="search" id="cq" placeholder="Имя, MAC, IP, производитель или комментарий" autocomplete="off"></label>
+<button type="button" class="btn" id="clients-reset" hidden>Сбросить</button>
+</div>
+<div class="card tablecard clients-card" id="clients-card"><div class="scroll"><table id="ctab" class="clients-table">
+<thead><tr>
+<th class="cs" data-client-sort="name" tabindex="0" scope="col" aria-sort="ascending">Устройство<span class="arr"></span></th>
+<th class="cs" data-client-sort="mac" tabindex="0" scope="col" aria-sort="none">MAC-адрес<span class="arr"></span></th>
+<th class="cs" data-client-sort="vendor" tabindex="0" scope="col" aria-sort="none">Производитель<span class="arr"></span></th>
+<th class="cs" data-client-sort="ip" tabindex="0" scope="col" aria-sort="none">IP-адрес<span class="arr"></span></th>
+<th class="cs" data-client-sort="updated" tabindex="0" scope="col" aria-sort="none">Обновлено<span class="arr"></span></th>
+<th scope="col"><span class="sr-only">Действия</span></th></tr></thead>
+<tbody id="clients-body">
+{% for c in clients %}{% set vendor = oui_lookup(c.mac) %}
+<tr class="client-row" data-name="{{ c.name or '' }}" data-mac="{{ c.mac }}" data-ip="{{ c.ip or '' }}" data-vendor="{{ vendor or '' }}" data-updated="{{ c.updated or '' }}"
+ data-search="{{ c.mac }} {{ c.ip or '' }} {{ c.name or '' }} {{ c.comment or '' }} {{ vendor or '' }} {{ c.iface or '' }} {{ c.mt_port or '' }}">
+<td class="client-identity"><div class="client-primary">{{ c.name or 'Без имени' }}</div>
+{% if c.comment %}<div class="client-comment">{{ c.comment }}</div>{% endif %}
+{% if c.iface or c.mt_port %}<div class="client-source">MikroTik{% if c.iface %} · {{ c.iface }}{% endif %}{% if c.mt_port %} · порт {{ c.mt_port }}{% endif %}</div>{% endif %}</td>
+<td class="client-mac mono" data-label="MAC">{{ c.mac }}</td>
+<td class="client-vendor" data-label="Производитель">{{ vendor or '—' }}</td>
+<td class="client-ip mono" data-label="IP">{{ c.ip or '—' }}</td>
+<td class="client-updated" data-label="Обновлено"><span class="mono">{{ c.updated or '—' }}</span></td>
+<td class="client-actions"><div class="acts">
+<a class="ib" href="{{ url_for('search', q=c.mac) }}" title="Найти на свичах: {{ c.mac }}" aria-label="Найти {{ c.mac }} на свичах">{{ icon('search') }}</a>
+<button type="button" class="ib" data-copy-mac="{{ c.mac }}" title="Копировать MAC: {{ c.mac }}" aria-label="Копировать MAC {{ c.mac }}">{{ icon('copy') }}</button>
+<button type="button" class="ib" data-edit-client data-mac="{{ c.mac }}" data-ip="{{ c.ip or '' }}" data-name="{{ c.name or '' }}" data-comment="{{ c.comment or '' }}" title="Изменить: {{ c.name or c.mac }}" aria-label="Изменить устройство {{ c.name or c.mac }}">{{ icon('edit') }}</button>
+<form method="post" action="{{ url_for('clients_delete', mac=c.mac) }}" onsubmit="return confirm('Удалить {{ c.mac }}?')">
+<button type="submit" class="ib danger" title="Удалить: {{ c.mac }}" aria-label="Удалить устройство {{ c.mac }}">{{ icon('trash') }}</button>
+</form>
+</div></td></tr>
+{% endfor %}
+{% if not clients %}<tr data-clients-empty><td colspan="6" class="empty">{{ icon('list','empty-icon') }}<h3>Устройств пока нет</h3><p>Добавьте запись вручную, импортируйте CSV или включите интеграцию MikroTik.</p><a class="btn primary" href="#addform" data-client-panel="addform">Добавить устройство</a></td></tr>{% endif %}
+<tr id="clients-no-results" hidden><td colspan="6" class="empty">{{ icon('search','empty-icon') }}<h3>Ничего не найдено</h3><p>Измените запрос или сбросьте выбранный фильтр.</p><button type="button" class="btn" data-client-reset>Сбросить фильтры</button></td></tr>
+</tbody></table></div></div>
+</section>
+
+<div class="card client-edit-panel" id="editform" hidden role="region" aria-labelledby="edit-client-title">
+<h3 class="h" id="edit-client-title">{{ icon('edit') }} Изменить <span class="mono" id="edit-client-mac"></span></h3>
+<form method="post" id="client-edit-form" data-action-template="{{ url_for('clients_edit', mac='PLACEHOLDER') }}">
+<div class="row2"><div><label for="edit-ip">IP</label><input id="edit-ip" name="ip" placeholder="192.168.1.50"></div>
+<div><label for="edit-name">Имя</label><input id="edit-name" name="name" placeholder="printer-3floor"></div></div>
+<label for="edit-comment">Комментарий</label><input id="edit-comment" name="comment" placeholder="HP LaserJet Pro">
+<div class="client-form-actions"><button class="primary">{{ icon('save') }} Сохранить изменения</button><button type="button" class="btn" id="client-edit-cancel">Отмена</button></div>
+</form></div>
+
+<details class="card client-form-panel" id="addform" {% if not clients %}open{% endif %}><summary>{{ icon('plus') }} <span>Добавить устройство вручную</span></summary>
+<form method="post" action="{{ url_for('clients_add') }}">
+<div class="row2"><div><label for="add-mac">MAC *</label><input id="add-mac" name="mac" placeholder="AA:BB:CC:DD:EE:FF" autocomplete="off" required></div>
+<div><label for="add-ip">IP</label><input id="add-ip" name="ip" placeholder="192.168.1.50" autocomplete="off"></div></div>
+<div class="row2"><div><label for="add-name">Имя</label><input id="add-name" name="name" placeholder="printer-3floor" autocomplete="off"></div>
+<div><label for="add-comment">Комментарий</label><input id="add-comment" name="comment" placeholder="HP LaserJet Pro" autocomplete="off"></div></div>
+<div class="client-form-actions"><button class="primary">{{ icon('save') }} Сохранить устройство</button></div>
+</form></details>
+
+<details class="card client-form-panel" id="import"><summary>{{ icon('upload') }} <span>Импорт устройств из CSV</span></summary>
+<form method="post" action="{{ url_for('clients_import') }}" enctype="multipart/form-data">
+<label for="client-csv">CSV-файл</label><input id="client-csv" type="file" name="file" accept=".csv,.txt,text/csv,text/plain" required>
+<p><small>Формат: <code>MAC,IP,Имя,Комментарий</code>. Заголовок пропускается. Разделитель — запятая, точка с запятой или табуляция.<br>
+MAC в любом формате: <code>AA:BB:CC:DD:EE:FF</code>, <code>aabbccddeeff</code>, <code>AA-BB-CC-DD-EE-FF</code>. Пустые поля не перезаписывают существующие.</small></p>
+<div class="client-form-actions"><button class="primary">{{ icon('upload') }} Загрузить CSV</button></div>
+</form></details>
+
+<script>
+(function(){
+var body=document.getElementById('clients-body'),rows=Array.from(body.querySelectorAll('tr.client-row'));
+var headers=Array.from(document.querySelectorAll('[data-client-sort]'));
+var filters=Array.from(document.querySelectorAll('[data-client-filter]'));
+var search=document.getElementById('cq'),reset=document.getElementById('clients-reset');
+var feedback=document.getElementById('client-feedback'),coll=new Intl.Collator('ru',{numeric:true,sensitivity:'base'});
+var state={q:'',filter:'all',sort:'name',dir:1},editOrigin=null;
+try{var saved=JSON.parse(localStorage.getItem('sm_clients_sort')||'null');if(saved&&headers.some(function(h){return h.getAttribute('data-client-sort')===saved.k;})){state.sort=saved.k;state.dir=saved.d===-1?-1:1;}}catch(e){}
+function ipKey(ip){var m=/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(ip);if(!m)return null;return ((Number(m[1])*256+Number(m[2]))*256+Number(m[3]))*256+Number(m[4]);}
+function compare(a,b){var k=state.sort,x=a.getAttribute('data-'+k)||'',y=b.getAttribute('data-'+k)||'';if(k==='ip'){var xi=ipKey(x),yi=ipKey(y);if(xi!==null&&yi!==null)return xi-yi;if(xi!==null)return -1;if(yi!==null)return 1;}
+if(k==='name'&&!x&&!y)return coll.compare(a.getAttribute('data-mac'),b.getAttribute('data-mac'));if(k==='name'&&!x)return 1;if(k==='name'&&!y)return -1;return coll.compare(x,y);}
+function matches(row){var f=state.filter;if(f==='with_ip'&&!row.getAttribute('data-ip'))return false;if(f==='named'&&!row.getAttribute('data-name'))return false;if(f==='unnamed'&&row.getAttribute('data-name'))return false;
+var q=state.q.toLowerCase();if(!q)return true;if((row.getAttribute('data-search')||'').toLowerCase().indexOf(q)>=0)return true;var compact=q.replace(/[^a-z0-9]/g,'');return compact.length>=2&&(row.getAttribute('data-mac')||'').toLowerCase().replace(/[^a-z0-9]/g,'').indexOf(compact)>=0;}
+function render(){var visible=0;rows.forEach(function(row){var show=matches(row);row.hidden=!show;if(show)visible++;});
+rows.sort(function(a,b){return compare(a,b)*state.dir||coll.compare(a.getAttribute('data-mac'),b.getAttribute('data-mac'));}).forEach(function(row){body.appendChild(row);});
+document.getElementById('clients-visible').textContent='Показано '+visible+' из '+rows.length;reset.hidden=state.filter==='all'&&!state.q;
+filters.forEach(function(btn){var on=btn.getAttribute('data-client-filter')===state.filter;btn.classList.toggle('on',on);btn.setAttribute('aria-pressed',on?'true':'false');});
+headers.forEach(function(th){var on=th.getAttribute('data-client-sort')===state.sort;th.setAttribute('aria-sort',on?(state.dir>0?'ascending':'descending'):'none');th.querySelector('.arr').textContent=on?(state.dir>0?'▲':'▼'):'';});
+var initial=document.querySelector('[data-clients-empty]'),noResults=document.getElementById('clients-no-results');if(initial)initial.hidden=!(rows.length===0&&state.filter==='all'&&!state.q);noResults.hidden=visible!==0||(rows.length===0&&state.filter==='all'&&!state.q);}
+function clearFilters(){state.q='';state.filter='all';search.value='';render();search.focus();}
+function sortBy(th){var key=th.getAttribute('data-client-sort');if(state.sort===key)state.dir=-state.dir;else{state.sort=key;state.dir=1;}try{localStorage.setItem('sm_clients_sort',JSON.stringify({k:state.sort,d:state.dir}));}catch(e){}render();}
+function openPanel(id){var panel=document.getElementById(id);if(!panel)return;if(panel.tagName==='DETAILS')panel.open=true;panel.scrollIntoView({block:'start'});var field=panel.querySelector('input');if(field)field.focus({preventScroll:true});}
+document.querySelectorAll('[data-client-panel]').forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();openPanel(a.getAttribute('data-client-panel'));});});
+filters.forEach(function(btn){btn.addEventListener('click',function(){var f=btn.getAttribute('data-client-filter');state.filter=state.filter===f?'all':f;render();});});
+headers.forEach(function(th){th.addEventListener('click',function(){sortBy(th);});th.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();sortBy(th);}});});
+search.addEventListener('input',function(){state.q=this.value.trim();render();});reset.addEventListener('click',clearFilters);
+body.addEventListener('click',function(e){if(e.target.closest('[data-client-reset]')){clearFilters();return;}var copy=e.target.closest('[data-copy-mac]');if(copy){copyText(copy.getAttribute('data-copy-mac'));return;}var edit=e.target.closest('[data-edit-client]');if(edit)openEdit(edit);});
+function announce(text){feedback.textContent=text;}
+function copyText(mac){var done=navigator.clipboard&&window.isSecureContext?navigator.clipboard.writeText(mac):new Promise(function(resolve,reject){var area=document.createElement('textarea');area.value=mac;area.setAttribute('readonly','');area.style.position='fixed';area.style.opacity='0';document.body.appendChild(area);area.select();var ok=document.execCommand('copy');area.remove();if(ok)resolve();else reject(new Error('copy'));});Promise.resolve(done).then(function(){announce('MAC '+mac+' скопирован');}).catch(function(){announce('Не удалось скопировать MAC. Выделите его в строке устройства.');});}
+var editPanel=document.getElementById('editform'),editForm=document.getElementById('client-edit-form');
+function openEdit(btn){editOrigin=btn;editForm.action=editForm.getAttribute('data-action-template').replace('PLACEHOLDER',encodeURIComponent(btn.getAttribute('data-mac')));document.getElementById('edit-client-mac').textContent=btn.getAttribute('data-mac');
+document.getElementById('edit-ip').value=btn.getAttribute('data-ip')||'';document.getElementById('edit-name').value=btn.getAttribute('data-name')||'';document.getElementById('edit-comment').value=btn.getAttribute('data-comment')||'';editPanel.hidden=false;editPanel.scrollIntoView({block:'start'});document.getElementById('edit-ip').focus({preventScroll:true});announce('Редактирование '+btn.getAttribute('data-mac'));}
+function closeEdit(){editPanel.hidden=true;if(editOrigin)editOrigin.focus();}
+document.getElementById('client-edit-cancel').addEventListener('click',closeEdit);
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!editPanel.hidden){e.preventDefault();closeEdit();}});
+if(location.hash==='#import'||location.hash==='#addform')openPanel(location.hash.slice(1));
+render();
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,184 @@
+{% extends "base.html" %}{% block body %}
+<div class="dashboard-head">
+<div><div class="eyebrow">Сетевая инфраструктура</div><div class="dashboard-title"><h1>Свичи</h1>
+<span class="live-badge" id="live-state" data-state="live"><span class="live-dot"></span><span id="live-label">Данные загружены</span></span></div>
+<p>Доступность устройств, методы проверки и состояние портов.</p></div>
+<div class="dashboard-actions">
+<button type="button" class="btn" id="refresh">{{ icon('refresh') }} Обновить</button>
+<button type="button" class="btn primary" id="checknow" title="Опросить все свичи прямо сейчас">{{ icon('zap') }} Проверить сейчас</button>
+</div></div>
+<div class="status-overview" role="group" aria-label="Фильтр по состоянию">
+<button type="button" class="status-filter on" data-f="all" aria-pressed="true"><span class="metric-copy"><span class="l">Всего</span><span class="metric-hint">все устройства</span></span><span class="n" id="c-all">0</span></button>
+<button type="button" class="status-filter up" data-f="up" aria-pressed="false"><span class="metric-copy"><span class="l">Работают</span><span class="metric-hint">доступны сейчас</span></span><span class="n" id="c-up">0</span></button>
+<button type="button" class="status-filter down" data-f="down" aria-pressed="false"><span class="metric-copy"><span class="l">Недоступны</span><span class="metric-hint">требуют внимания</span></span><span class="n" id="c-down">0</span></button>
+<button type="button" class="status-filter" data-f="paused" aria-pressed="false"><span class="metric-copy"><span class="l">На паузе</span><span class="metric-hint">опрос отключён</span></span><span class="n" id="c-paused">0</span></button>
+<button type="button" class="status-filter daily" data-f="down24" aria-pressed="false"><span class="metric-copy"><span class="l">Недоступны за сутки</span><span class="metric-hint">сбои за последние 24 часа</span></span><span class="n" id="c-down24">0</span></button>
+</div>
+<section class="devices-section" aria-labelledby="devices-title">
+<div class="devices-head"><div><h2 id="devices-title">Список устройств</h2><span class="muted" id="visible-count"></span></div>
+<span class="update-state" id="upd" role="status" aria-live="polite"></span></div>
+<div class="device-controls">
+<label class="search-box" for="q">{{ icon('search') }}<input type="search" id="q" placeholder="Название или IP-адрес" autocomplete="off"></label>
+<button type="button" class="btn" id="reset-filters" hidden>Сбросить</button>
+<label class="auto-refresh"><input type="checkbox" id="auto" checked> Автообновление <span class="muted">10 сек</span></label>
+</div>
+<div class="card tablecard devices-card" id="devices-card"><div class="scroll"><table class="devices-table">
+<thead><tr>
+<th class="s" data-k="name" tabindex="0" scope="col" aria-sort="none">Название<span class="arr"></span></th>
+<th class="s" data-k="ip" tabindex="0" scope="col" aria-sort="none">Адрес<span class="arr"></span></th>
+<th class="s" data-k="type" tabindex="0" scope="col" aria-sort="none">Проверка<span class="arr"></span></th>
+<th class="s" data-k="status" tabindex="0" scope="col" aria-sort="none">Статус<span class="arr"></span></th>
+<th class="s" data-k="check" tabindex="0" scope="col" aria-sort="none">Проверен<span class="arr"></span></th>
+<th class="s" data-k="since" tabindex="0" scope="col" aria-sort="none">Состояние с<span class="arr"></span></th><th scope="col"><span class="sr-only">Действия</span></th></tr></thead>
+<tbody id="tb"></tbody></table></div><div class="empty" id="empty" hidden></div></div>
+</section>
+<details class="card addbox" id="addbox" {% if not data %}open{% endif %}><summary>{{ icon('plus') }} Добавить свичи</summary>
+<form method="post" action="{{ url_for('add') }}">
+<label style="margin-top:4px">По одному в строке</label>
+<textarea name="lines" rows="5" placeholder="Core-SW 10.0.0.1&#10;Корпус 2, этаж 3;10.0.2.13&#10;Web-SW 10.0.0.5 80&#10;Access-1 10.0.1.5 snmp:public"></textarea>
+<small>«Название IP» — ping · «Название IP порт» — TCP-порт · «Название IP snmp» или «snmp:community» — SNMP. Можно разделять «;».
+Список можно перенести из другой копии программы через Настройки → Перенос конфигурации.</small><br><br>
+<button class="primary">Добавить</button></form></details>
+<script>
+(function(){
+var DATA={{ data|tojson }};
+var IC={{ icons|tojson }};
+function ic(n,c){return '<svg class="ic'+(c?' '+c:'')+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+IC[n]+'</svg>';}
+var U={api:{{ url_for('api_switches')|tojson }},check:{{ url_for('api_check_now')|tojson }},edit:{{ url_for('edit', sid=0)|tojson }},
+ports:{{ url_for('ports', sid=0)|tojson }},toggle:{{ url_for('toggle', sid=0)|tojson }},remove:{{ url_for('delete', sid=0)|tojson }}};
+var SV='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">';
+var I={edit:SV+'<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4z"/></svg>',
+pause:SV+'<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>',
+play:SV+'<polygon points="6 3 20 12 6 21 6 3"/></svg>',
+trash:SV+'<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>',
+list:SV+'<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>',
+chevron:SV+'<polyline points="6 9 12 15 18 9"/></svg>'};
+var S={sort:'status',dir:1,filter:'all',q:''},auto=true,expanded=new Set(),loading=false;
+try{var sv=JSON.parse(localStorage.getItem('sm_sort')||'null');if(sv&&sv.k){S.sort=sv.k;S.dir=sv.d===-1?-1:1;}
+if(localStorage.getItem('sm_auto')==='0')auto=false;}catch(e){}
+function $(i){return document.getElementById(i);}
+function u(k,id){return U[k].replace(/0$/,id);}
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function eff(s){return s.enabled?s.status:'paused';}
+function dur(sec){if(sec===null||sec===undefined)return '—';if(sec<60)return sec+' с';var m=Math.floor(sec/60);if(m<60)return m+' мин';
+var h=Math.floor(m/60);if(h<24)return h+' ч '+(m%60)+' мин';var d=Math.floor(h/24);return d+' д '+(h%24)+' ч';}
+function rel(sec){if(sec===null||sec===undefined)return '—';return sec<5?'только что':dur(sec)+' назад';}
+function nz(v){return v===null||v===undefined?1e12:v;}
+function ipKey(ip){var m=/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(ip);if(!m)return null;
+return ((Number(m[1])*256+Number(m[2]))*256+Number(m[3]))*256+Number(m[4]);}
+var coll=new Intl.Collator('ru',{numeric:true,sensitivity:'base'});
+var ORDER={down:0,unknown:1,up:2,paused:3};
+var KEYS={
+name:function(a,b){return coll.compare(a.name,b.name);},
+ip:function(a,b){var x=ipKey(a.ip),y=ipKey(b.ip);if(x!==null&&y!==null)return x-y;if(x!==null)return -1;if(y!==null)return 1;return coll.compare(a.ip,b.ip);},
+type:function(a,b){return coll.compare(a.type,b.type);},
+status:function(a,b){return ORDER[eff(a)]-ORDER[eff(b)];},
+check:function(a,b){return nz(a.check_ago)-nz(b.check_ago);},
+since:function(a,b){return nz(a.since)-nz(b.since);}};
+var PILL={up:'Работает',down:'Недоступен',unknown:'Ожидание',paused:'Пауза'};
+var PIC={up:'check-circle',down:'x-circle',unknown:'clock',paused:'pause-circle'};
+function typeCell(s){if(s.type==='tcp')return '<span class="tag">'+ic('plug')+'TCP :'+s.port+'</span>';
+if(s.type==='snmp')return '<span class="tag">'+ic('gauge')+'SNMP</span>'+(s.watch?' <small>· '+s.watch+' порт.</small>':'');
+return '<span class="tag">'+ic('activity')+'Ping</span>';}
+function statusCell(s){var e=eff(s),h='<span class="pill '+e+'">'+ic(PIC[e])+PILL[e]+'</span>';
+if(s.maintenance){h+='<span class="chip" title="Режим обслуживания до '+esc(s.maintenance_until||'')+'">'+ic('bell')+'обслуж.</span>';}
+if(s.down_ports&&s.down_ports.length&&e!=='paused'){var n=s.down_ports.slice(0,2).join(', ')+(s.down_ports.length>2?' +'+(s.down_ports.length-2):'');
+h+='<span class="chip" title="'+esc(s.down_ports.join(', '))+'">'+ic('arrow-down')+esc(n)+'</span>';}
+if(e==='down'&&s.since!==null)h+='<div class="sub">уже '+dur(s.since)+'</div>';
+else if(e==='up'&&s.since!==null)h+='<div class="sub">в сети '+dur(s.since)+'</div>';
+if(e!=='paused'&&s.snmp_warn)h+='<span class="chip" title="'+esc(s.err||'SNMP не отвечает')+'">'+ic('alert-triangle')+'SNMP</span>';
+if(e==='down'&&s.err)h+='<div class="sub dn" title="'+esc(s.err)+'">'+esc(s.err.slice(0,70))+'</div>';
+if(s.latency_ms>0&&e==='up')h+='<div class="sub mono">'+s.latency_ms+' мс</div>';
+if(s.ubnt&&s.ubnt.rssi!==undefined&&s.ubnt.rssi!==0){
+  var u=s.ubnt;
+  var cls=u.rssi<-75?'dn':(u.ccq<50?'mv':'');
+  h+='<div class="sub mono'+(cls?' '+cls:'')+'">📡 '+u.rssi+' dBm · '+u.ccq+'% · '+u.tx+'/'+u.rx+' Мбит';
+  if(u.essid)h+=' · '+esc(u.essid);
+  h+='</div>';
+}
+return h;}
+function detailItem(label,value){return '<div><dt>'+label+'</dt><dd>'+(value===null||value===undefined||value===''?'—':value)+'</dd></div>';}
+function detailRow(s){
+var open=expanded.has(String(s.id)),method=s.type==='tcp'?'TCP-порт '+s.port:(s.type==='snmp'?'SNMP':'Ping');
+var details=detailItem('Адрес','<span class="mono">'+esc(s.ip)+'</span>')+detailItem('Метод проверки',esc(method))+
+ detailItem('Последняя проверка',esc(s.last_check||''))+detailItem('Состояние изменилось',esc(s.last_change||''))+
+ detailItem('Последний сбой за 24 ч',s.down_24h?esc(s.last_down||'текущий сбой'):'Не зафиксирован')+
+ detailItem('Родительский свич',esc(s.parent_name||''))+detailItem('Контролируемые порты',s.watch?esc(s.watch)+' порт.':'');
+if(s.latency_ms>0)details+=detailItem('Задержка',esc(s.latency_ms)+' мс');
+if(s.maintenance)details+=detailItem('Обслуживание до',esc(s.maintenance_until||''));
+if(s.ubnt&&s.ubnt.rssi!==undefined&&s.ubnt.rssi!==0){var u=s.ubnt;details+=detailItem('Радиосвязь',esc(u.rssi+' dBm · CCQ '+u.ccq+'% · TX/RX '+u.tx+'/'+u.rx+' Мбит'+(u.essid?' · '+u.essid:'')));}
+return '<tr class="device-detail'+(open?' open':'')+'" id="details-'+s.id+'" aria-hidden="'+(open?'false':'true')+'"'+(open?'':' inert')+'><td colspan="7"><div class="device-detail-wrap"><div class="device-detail-inner"><div class="device-detail-body"><dl class="device-detail-grid">'+details+'</dl>'+
+(s.err?'<p class="detail-error dn"><b>Подробности:</b> '+esc(s.err)+'</p>':'')+'</div></div></div></td></tr>';}
+function actions(s){
+var name=esc(s.name),toggle=s.enabled?'Поставить на паузу':'Возобновить';
+return '<div class="acts">'+
+(s.type==='snmp'?'<a class="ib" href="'+u('ports',s.id)+'" title="Контролируемые порты: '+name+'" aria-label="Контролируемые порты: '+name+'">'+I.list+'</a>':'')+
+'<a class="ib" href="'+u('edit',s.id)+'" title="Изменить: '+name+'" aria-label="Изменить: '+name+'">'+I.edit+'</a>'+
+'<button type="button" class="ib" data-act="toggle" data-id="'+s.id+'" title="'+toggle+': '+name+'" aria-label="'+toggle+': '+name+'">'+(s.enabled?I.pause:I.play)+'</button>'+
+'<button type="button" class="ib danger" data-act="remove" data-id="'+s.id+'" data-name="'+name+'" title="Удалить: '+name+'" aria-label="Удалить: '+name+'">'+I.trash+'</button></div>';}
+function render(){
+var cnt={all:DATA.length,up:0,down:0,paused:0,down24:0};
+DATA.forEach(function(s){var e=eff(s);if(cnt[e]!==undefined)cnt[e]++;if(s.down_24h)cnt.down24++;});
+for(var k in cnt)$('c-'+k).textContent=cnt[k];
+document.title=(cnt.down?'('+cnt.down+') ':'')+'Switch Monitor';
+var qq=S.q.toLowerCase();
+var rows=DATA.filter(function(s){
+if(S.filter==='down24'){if(!s.down_24h)return false;}
+else if(S.filter!=='all'&&eff(s)!==S.filter)return false;
+return !qq||s.name.toLowerCase().indexOf(qq)>=0||s.ip.toLowerCase().indexOf(qq)>=0;});
+var cmp=KEYS[S.sort]||KEYS.status;
+rows.sort(function(a,b){return cmp(a,b)*S.dir||KEYS.ip(a,b)||KEYS.name(a,b);});
+$('tb').innerHTML=rows.map(function(s){
+var id=String(s.id),open=expanded.has(id);
+var nm='<div class="nm">'+ic('switch','dev')+'<button type="button" class="switch-name" data-expand="'+id+'" aria-expanded="'+(open?'true':'false')+'" aria-controls="details-'+id+'" title="Подробности: '+esc(s.name)+'"><span>'+esc(s.name)+'</span>'+I.chevron.replace('<svg ','<svg class="ic expand-chevron" ')+'</button>'+(s.parent_name?'<small class="muted" title="Родитель"> ↑'+esc(s.parent_name)+'</small>':'')+'</div>';
+return '<tr class="device-row '+eff(s)+(open?' expanded':'')+'" data-row-id="'+id+'"><td class="cell-name">'+nm+'</td><td class="cell-ip ip">'+esc(s.ip)+'</td><td class="cell-type">'+typeCell(s)+'</td><td class="cell-status">'+statusCell(s)+
+'</td><td class="cell-check" title="'+esc(s.last_check||'')+'">'+rel(s.check_ago)+'</td><td class="cell-since" title="'+esc(s.last_change||'')+'">'+(s.since===null?'—':dur(s.since))+'</td><td class="cell-actions">'+actions(s)+'</td></tr>'+detailRow(s);}).join('');
+var em=$('empty');em.hidden=rows.length>0;
+if(!rows.length)em.innerHTML=DATA.length?ic('search','empty-icon')+'<h3>Ничего не найдено</h3><p>Измените запрос или сбросьте выбранный фильтр.</p><button type="button" class="btn" data-clear-filters>Сбросить фильтры</button>':ic('switch','empty-icon')+'<h3>Свичей пока нет</h3><p>Добавьте первое устройство вручную или импортируйте конфигурацию.</p><a class="btn primary" href="#addbox" data-open-add>Добавить свич</a>';
+$('visible-count').textContent='Показано '+rows.length+' из '+DATA.length;
+$('reset-filters').hidden=S.filter==='all'&&!S.q;
+document.querySelectorAll('th.s').forEach(function(th){var active=th.getAttribute('data-k')===S.sort;th.querySelector('.arr').textContent=active?(S.dir>0?'▲':'▼'):'';th.setAttribute('aria-sort',active?(S.dir>0?'ascending':'descending'):'none');});
+document.querySelectorAll('.status-filter').forEach(function(t){var on=t.getAttribute('data-f')===S.filter;t.classList.toggle('on',on);t.setAttribute('aria-pressed',on?'true':'false');});}
+function setExpanded(id,on){
+id=String(id);if(on)expanded.add(id);else expanded.delete(id);
+var b=$('tb').querySelector('[data-expand="'+id+'"]'),d=$('details-'+id);if(!b||!d)return;
+b.setAttribute('aria-expanded',on?'true':'false');b.closest('tr.device-row').classList.toggle('expanded',on);
+d.classList.toggle('open',on);d.setAttribute('aria-hidden',on?'false':'true');if(on)d.removeAttribute('inert');else d.setAttribute('inert','');}
+function clearFilters(){S.filter='all';S.q='';$('q').value='';render();$('q').focus();}
+function live(state,text){$('live-state').setAttribute('data-state',state);$('live-label').textContent=text;}
+function stamp(){var d=new Date(),p=function(n){return (n<10?'0':'')+n;};$('upd').classList.remove('error');$('upd').textContent='Обновлено в '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}
+function load(){
+if(loading)return Promise.resolve();loading=true;$('refresh').disabled=true;$('devices-card').setAttribute('aria-busy','true');
+return fetch(U.api,{credentials:'same-origin',cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();})
+.then(function(d){DATA=d.switches;render();stamp();if(d.stale){$('upd').textContent+=' · монитор не выполняет проверки';live('down','Опрос завис');}else if(d.monitor&&!d.monitor.primary){live('paused','Standby · пауза');}else live('live','Опрос работает');})
+.catch(function(){$('upd').textContent='Нет связи с сервером';$('upd').classList.add('error');live('down','Нет связи');})
+.then(function(){loading=false;$('refresh').disabled=false;$('devices-card').setAttribute('aria-busy','false');});}
+function post(url){return fetch(url,{method:'POST',credentials:'same-origin',redirect:'manual'});}
+function saveSort(){try{localStorage.setItem('sm_sort',JSON.stringify({k:S.sort,d:S.dir}));}catch(e){}}
+function sortBy(th){var k=th.getAttribute('data-k');if(S.sort===k)S.dir=-S.dir;else{S.sort=k;S.dir=1;}saveSort();render();}
+document.querySelectorAll('th.s').forEach(function(th){th.addEventListener('click',function(){sortBy(th);});th.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();sortBy(th);}});});
+document.querySelectorAll('.status-filter').forEach(function(t){t.addEventListener('click',function(){var f=t.getAttribute('data-f');
+S.filter=(S.filter===f)?'all':f;render();});});
+$('q').addEventListener('input',function(){S.q=this.value.trim();render();});
+$('reset-filters').onclick=clearFilters;
+$('empty').addEventListener('click',function(e){if(e.target.closest('[data-clear-filters]'))clearFilters();});
+document.addEventListener('click',function(e){var a=e.target.closest('[data-open-add]');if(a){$('addbox').open=true;$('addbox').querySelector('textarea').focus();}});
+$('tb').addEventListener('click',function(e){
+var x=e.target.closest('[data-expand]');if(x){var id=x.getAttribute('data-expand');setExpanded(id,!expanded.has(id));return;}
+var row=e.target.closest('tr.device-row');if(row&&!e.target.closest('a,button,input,select,textarea,label')){var rid=row.getAttribute('data-row-id');setExpanded(rid,!expanded.has(rid));return;}
+var b=e.target.closest('button[data-act]');if(!b)return;var id=b.getAttribute('data-id');
+if(b.getAttribute('data-act')==='remove'){if(!confirm('Удалить «'+b.getAttribute('data-name')+'»?'))return;post(u('remove',id)).then(load);}
+else post(u('toggle',id)).then(load);});
+$('refresh').onclick=load;
+$('auto').checked=auto;
+$('auto').onchange=function(){auto=this.checked;try{localStorage.setItem('sm_auto',auto?'1':'0');}catch(e){}if(auto)load();};
+$('checknow').onclick=function(){var b=this;b.disabled=true;b.setAttribute('aria-busy','true');b.innerHTML=ic('refresh','spin')+' Проверяю…';
+fetch(U.check,{method:'POST',credentials:'same-origin'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();})
+.then(function(d){DATA=d.switches;render();stamp();live('live',d.busy?'Опрос уже выполняется':'Опрос выполнен');}).catch(function(){$('upd').textContent='Ошибка проверки';$('upd').classList.add('error');live('down','Ошибка опроса');})
+.then(function(){b.disabled=false;b.setAttribute('aria-busy','false');b.innerHTML=ic('zap')+' Проверить сейчас';});};
+setInterval(function(){if(auto&&!document.hidden)load();},10000);
+document.addEventListener('visibilitychange',function(){if(!document.hidden&&auto)load();});
+render();stamp();
+})();
+</script>
+{% endblock %}
