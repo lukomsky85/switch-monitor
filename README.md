@@ -8,6 +8,7 @@
 
 [Возможности](#возможности) · [Быстрый старт](#быстрый-старт) · [HA-кластер](#отказоустойчивый-ha-кластер) · [Настройка](#основные-параметры) · [English](#english-overview)
 
+[![Tests](https://github.com/lukomsky85/switch-monitor/actions/workflows/tests.yml/badge.svg)](https://github.com/lukomsky85/switch-monitor/actions/workflows/tests.yml)
 ![Python 3](https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white)
 ![Flask](https://img.shields.io/badge/Flask-3-000000?logo=flask)
 ![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?logo=sqlite)
@@ -171,6 +172,26 @@ gunicorn --config gunicorn.conf.py app:app
 
 > **Важно:** не используйте пароль по умолчанию `admin/admin` в рабочей сети. Задайте `WEB_PASS` и `SECRET_KEY` до запуска.
 
+## Автоматические тесты и CI
+
+Тестовый набор использует временную SQLite-базу для каждой проверки и не изменяет рабочий `monitor.db`. Внешние SNMP- и Telegram-запросы не выполняются. Покрыты миграции и идемпотентный backfill, SNMP-дельты и сбросы счётчиков, подтверждение errors/discards, жизненный цикл инцидентов, API, CSRF, standby read-only, межузловая авторизация и SHA-256/целостность HA-снимков. Отдельные Chromium-проверки открывают настоящую страницу аналитики на мобильной и desktop-ширине, проверяют оси, отсутствие переполнения, tooltip и автообновление.
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+
+# Unit и integration, без браузера
+python -m pytest -m 'not browser' -q
+
+# Браузерные проверки интерфейса
+python -m playwright install --with-deps chromium
+python -m pytest -m browser -q
+
+# Весь набор
+python -m pytest -q
+```
+
+Workflow **Tests** в `.github/workflows/tests.yml` запускает обе группы при каждом `push` и Pull Request. Для повторяющихся запусков одной ветки предыдущий незавершённый workflow отменяется, а зависимости Python кэшируются.
+
 ## Структура проекта
 
 `app.py` остаётся совместимой точкой запуска, а реализация разделена на доменные модули пакета `switch_monitor`:
@@ -182,6 +203,10 @@ switch-monitor/
 ├── install.sh                  # установка программы, пакета и шаблонов
 ├── cluster_enable.py           # root-owned помощник включения HA
 ├── requirements.txt
+├── requirements-dev.txt       # pytest и Playwright для разработки
+├── pytest.ini
+├── tests/                     # временная SQLite, API/HA и Chromium-проверки
+├── .github/workflows/tests.yml # CI при каждом push и Pull Request
 └── switch_monitor/
     ├── config.py               # переменные окружения, пути, лимиты, DEFAULTS
     ├── extensions.py           # единый Flask-объект
@@ -355,6 +380,8 @@ Public HTTPS updates require no token and run without interactive Git prompts. B
 A single node can become the cluster primary from **Settings → Cluster**. The setup form accepts a free VIP, prefix length, network interface and optional standby IP. A root-owned helper registered by the installer performs the system changes; the web application only submits a validated JSON request and never receives the generated cluster secrets. Existing installations must rerun the updated installer once in `single` mode with their current port to register this helper before the button becomes available.
 
 **Project structure:** `app.py` remains the compatible entry point, while the `switch_monitor` package separates configuration, SQLite, authentication, HA, backups, Git updates, SNMP, network integrations, monitoring, notifications, reports and runtime startup. Web handlers live in `switch_monitor/routes/`, and Jinja templates live in `switch_monitor/templates/`. Routes share one Flask object without Blueprint prefixes, preserving existing URLs and endpoint names. Copy or install the whole repository, including the package and both subdirectories; `app.py` alone is no longer sufficient.
+
+**Tests and CI:** install `requirements-dev.txt` and run `python -m pytest -q`, or select `-m 'not browser'` / `-m browser`. Each test uses a temporary SQLite database. The suite covers migrations, SNMP deltas, incidents, authenticated APIs, HA snapshot integrity and real Chromium layouts. GitHub Actions runs both groups on every push and pull request.
 
 **Quick start:**
 

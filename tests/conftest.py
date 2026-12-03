@@ -1,0 +1,85 @@
+"""Общие изолированные fixtures: временная БД, Flask client и локальный HTTP-сервер."""
+import base64
+import os
+import threading
+
+import pytest
+
+# Тестовые значения задаются до импорта конфигурации приложения.
+os.environ["WEB_USER"] = "tester"
+os.environ["WEB_PASS"] = "test-password"
+os.environ["CLUSTER_ENABLED"] = "0"
+os.environ["SECRET_KEY"] = "test-only-secret-key"
+
+from switch_monitor import bootstrap  # noqa: F401,E402
+from switch_monitor import cluster, config, db, incidents, monitoring  # noqa: E402
+from switch_monitor.extensions import app  # noqa: E402
+from switch_monitor.routes import cluster as cluster_routes  # noqa: E402
+from switch_monitor.routes import main as main_routes  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def isolated_db(tmp_path, monkeypatch):
+    """Каждый тест получает новую БД и не трогает monitor.db разработчика."""
+    path = tmp_path / "monitor-test.db"
+    for module in (config, db, incidents, monitoring, cluster, cluster_routes, main_routes):
+        monkeypatch.setattr(module, "DB_PATH", str(path), raising=False)
+    monkeypatch.setattr(cluster, "_cluster_role_cache", {"role": "UNKNOWN", "ts": 0.0})
+    monkeypatch.setattr(cluster, "_cluster_switchover_in_progress", False)
+    db.init_db()
+    app.config.update(TESTING=True)
+    return path
+
+
+@pytest.fixture
+def client():
+    return app.test_client()
+
+
+@pytest.fixture
+def auth_headers():
+    token = base64.b64encode(b"tester:test-password").decode("ascii")
+    return {"Authorization": f"Basic {token}"}
+
+
+@pytest.fixture
+def switch_factory():
+    def create(name="Test switch", ip="192.0.2.10", check_type="snmp", **values):
+        columns = {
+            "name": name,
+            "ip": ip,
+            "check_type": check_type,
+            "enabled": 1,
+            "status": "unknown",
+            "watch_ports": "3,4,8",
+            "port_state": "{}",
+            **values,
+        }
+        names = ",".join(columns)
+        placeholders = ",".join("?" for _ in columns)
+        db.q(
+            f"INSERT INTO switches({names}) VALUES({placeholders})",
+            tuple(columns.values()),
+        )
+        row = db.q(
+            "SELECT * FROM switches WHERE name=? AND ip=? ORDER BY id DESC LIMIT 1",
+            (name, ip), one=True,
+        )
+        return dict(row)
+
+    return create
+
+
+@pytest.fixture
+def live_server(isolated_db):
+    """HTTP-сервер без фонового SNMP-цикла для настоящих браузерных проверок."""
+    from werkzeug.serving import make_server
+
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
