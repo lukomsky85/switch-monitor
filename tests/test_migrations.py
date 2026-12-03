@@ -94,6 +94,17 @@ def test_legacy_schema_is_upgraded_and_backfill_does_not_duplicate(isolated_db):
     state_columns = {r[1] for r in q("PRAGMA table_info(port_counter_state)")}
     assert {"in_packets", "out_packets"} <= counter_columns
     assert {"error_notified", "discard_notified", "combined_notified"} <= state_columns
+    switch_columns = {r[1] for r in q("PRAGMA table_info(switches)")}
+    assert {
+        "snmp_v3_user", "snmp_v3_level", "snmp_v3_auth_protocol", "snmp_v3_auth_key",
+        "snmp_v3_priv_protocol", "snmp_v3_priv_key", "snmp_v3_context",
+    } <= switch_columns
+    legacy = q("SELECT * FROM switches WHERE id=1", one=True)
+    assert legacy["snmp_version"] == 1
+    assert legacy["snmp_v3_level"] == "noAuthNoPriv"
+    assert legacy["snmp_v3_auth_protocol"] == "SHA"
+    assert legacy["snmp_v3_priv_protocol"] == "AES128"
+    assert legacy["snmp_v3_auth_key"] == legacy["snmp_v3_priv_key"] == ""
     hourly = q("SELECT * FROM port_hourly WHERE switch_id=1 AND if_index=8")
     assert len(hourly) == 1
     row = hourly[0]

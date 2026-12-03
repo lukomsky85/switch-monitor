@@ -19,7 +19,7 @@ from .db import get_settings, now, q
 from .incidents import sync_port_incident
 from .network import _fmt_ticks, _is_ubnt_device, _parse_ubnt_model, _port_descr, last_clients_text, read_ubnt_wireless
 from .notifications import emit, flush_outbox, flush_pending, notify
-from .snmp import OID_ALIAS, OID_IFDESCR, OID_IFHCINOCT, OID_IFHCOUTOCT, OID_IFHIGHSPEED, OID_IFINDISC, OID_IFINERR, OID_IFINNUCAST, OID_IFINOCT, OID_IFINUCAST, OID_IFOUTDISC, OID_IFOUTERR, OID_IFOUTNUCAST, OID_IFOUTOCT, OID_IFOUTUCAST, OID_IFSPEED, OID_IFSTATUS, OID_SYSNAME, OID_UPTIME, SnmpError, UBNT_OID_SYSDESCR, snmp_request
+from .snmp import OID_ALIAS, OID_IFDESCR, OID_IFHCINOCT, OID_IFHCOUTOCT, OID_IFHIGHSPEED, OID_IFINDISC, OID_IFINERR, OID_IFINNUCAST, OID_IFINOCT, OID_IFINUCAST, OID_IFOUTDISC, OID_IFOUTERR, OID_IFOUTNUCAST, OID_IFOUTOCT, OID_IFOUTUCAST, OID_IFSPEED, OID_IFSTATUS, OID_SYSNAME, OID_UPTIME, SnmpError, UBNT_OID_SYSDESCR, snmp_request_for
 from .state import MONITOR_WAKE, task_heartbeat
 from .topology import is_in_maintenance, is_parent_down, record_uptime, switch_depth
 
@@ -35,16 +35,14 @@ _db_maintenance_state = {
 def check_snmp(sw):
     """Доступность = ответ на запрос sysUpTime. Заодно читаем состояние выбранных портов,
     счётчики трафика/ошибок (если включены) и беспроводные метрики Ubiquiti airMAX."""
-    host, port = sw["ip"], int(sw["port"] or 161)
-    comm = sw["snmp_community"] or "public"
     ver = 1 if sw["snmp_version"] is None else int(sw["snmp_version"])
-    up = dict(snmp_request(host, comm, [OID_UPTIME], port, ver)).get(OID_UPTIME)
+    up = dict(snmp_request_for(sw, [OID_UPTIME])).get(OID_UPTIME)
     extra = {"uptime": up if isinstance(up, int) else None, "ports": {}, "name": None,
              "counters": {}, "ubnt": None, "model": None}
     # sysDescr — для определения модели и Ubiquiti-устройств
     sysdescr = None
     try:
-        sysdescr = dict(snmp_request(host, comm, [UBNT_OID_SYSDESCR], port, ver)).get(UBNT_OID_SYSDESCR)
+        sysdescr = dict(snmp_request_for(sw, [UBNT_OID_SYSDESCR])).get(UBNT_OID_SYSDESCR)
     except SnmpError:
         pass
     if isinstance(sysdescr, str) and sysdescr.strip():
@@ -59,7 +57,7 @@ def check_snmp(sw):
                 pass
     if sw["name"] == sw["ip"]:                # имя не задано вручную — берём sysName со свича
         try:
-            nm = dict(snmp_request(host, comm, [OID_SYSNAME], port, ver)).get(OID_SYSNAME)
+            nm = dict(snmp_request_for(sw, [OID_SYSNAME])).get(OID_SYSNAME)
             if isinstance(nm, str) and nm.strip():
                 extra["name"] = nm.strip()[:100]
         except SnmpError:
@@ -67,8 +65,8 @@ def check_snmp(sw):
     ports = [int(x) for x in (sw["watch_ports"] or "").split(",") if x.strip().isdigit()][:MAX_WATCH_PORTS]
     s = get_settings()
     want_counters = s.get("port_counters") == "1"
-    # v2c → предпочитаем 64-битные счётчики; v1 — только 32-битные
-    use_hc = want_counters and ver == 2
+    # v2c/v3 → предпочитаем 64-битные счётчики; v1 — только 32-битные
+    use_hc = want_counters and ver in (1, 3)
     for i in range(0, len(ports), 4):         # небольшими пачками (по 4 порта = 8-12 OID)
         chunk = ports[i:i + 4]
         oids = []
@@ -86,7 +84,7 @@ def check_snmp(sw):
                     oids += [f"{OID_IFHCINOCT}.{n}", f"{OID_IFHCOUTOCT}.{n}",
                              f"{OID_IFHIGHSPEED}.{n}", f"{OID_ALIAS}.{n}"]
         try:
-            vals = dict(snmp_request(host, comm, oids, port, ver))
+            vals = dict(snmp_request_for(sw, oids))
         except SnmpError:
             continue                          # порты — вторичны, на доступность свича не влияют
         for n in chunk:

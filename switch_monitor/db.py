@@ -183,6 +183,13 @@ def init_db():
     """)
     cols = {r[1] for r in c.execute("PRAGMA table_info(switches)")}
     for col, ddl in (("snmp_community", "TEXT"), ("snmp_version", "INTEGER DEFAULT 1"),
+                     ("snmp_v3_user", "TEXT DEFAULT ''"),
+                     ("snmp_v3_level", "TEXT DEFAULT 'noAuthNoPriv'"),
+                     ("snmp_v3_auth_protocol", "TEXT DEFAULT 'SHA'"),
+                     ("snmp_v3_auth_key", "TEXT DEFAULT ''"),
+                     ("snmp_v3_priv_protocol", "TEXT DEFAULT 'AES128'"),
+                     ("snmp_v3_priv_key", "TEXT DEFAULT ''"),
+                     ("snmp_v3_context", "TEXT DEFAULT ''"),
                      ("watch_ports", "TEXT"), ("port_state", "TEXT"), ("last_uptime", "INTEGER"),
                      ("last_error", "TEXT"), ("snmp_warn", "INTEGER DEFAULT 0"),
                      ("snmp_fail", "INTEGER DEFAULT 0"), ("mt_uplink", "TEXT"),

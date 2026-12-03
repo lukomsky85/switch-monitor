@@ -1,6 +1,6 @@
 {% extends "base.html" %}{% block body %}
 <div class="card narrow"><h3>Редактирование свича</h3>
-<form method="post">
+<form method="post" autocomplete="off">
 <label>Название</label><input name="name" value="{{ sw.name }}" required>
 <label>IP-адрес или имя хоста</label><input name="ip" value="{{ sw.ip }}" required>
 <label>Тип проверки</label>
@@ -9,10 +9,37 @@
 <option value="tcp" {% if sw.check_type == 'tcp' %}selected{% endif %}>TCP-порт</option>
 <option value="snmp" {% if sw.check_type == 'snmp' %}selected{% endif %}>SNMP (доступность, перезагрузка, состояние портов)</option></select>
 <div id="pw"><label id="pl">Порт</label><input type="number" name="port" min="1" max="65535" value="{{ sw.port or '' }}"></div>
-<div id="sn"><div class="row2"><div><label>SNMP community</label><input name="snmp_community" value="{{ sw.snmp_community or 'public' }}"></div>
-<div><label>Версия SNMP</label><select name="snmp_version">
-<option value="1" {% if sw.snmp_version != 0 %}selected{% endif %}>v2c</option>
-<option value="0" {% if sw.snmp_version == 0 %}selected{% endif %}>v1</option></select></div></div>
+<div id="sn"><div class="row2"><div id="v12"><label for="community">SNMP community</label><input id="community" name="snmp_community" value="{{ sw.snmp_community or 'public' }}" autocomplete="off"></div>
+<div><label for="sv">Версия SNMP</label><select name="snmp_version" id="sv" onchange="upd()">
+<option value="1" {% if sw.snmp_version != 0 and sw.snmp_version != 3 %}selected{% endif %}>v2c</option>
+<option value="0" {% if sw.snmp_version == 0 %}selected{% endif %}>v1</option>
+<option value="3" {% if sw.snmp_version == 3 %}selected{% endif %}>v3 (USM)</option></select></div></div>
+<div id="v3cfg">
+<div class="row2"><div><label for="v3user">Имя пользователя USM</label>
+<input name="snmp_v3_user" id="v3user" value="{{ v3.user }}" maxlength="64" autocomplete="off" placeholder="например monitor"></div>
+<div><label for="sl">Уровень безопасности</label><select name="snmp_v3_level" id="sl" onchange="updV3()">
+{% for level in ('noAuthNoPriv','authNoPriv','authPriv') %}<option value="{{ level }}" {% if v3.level == level %}selected{% endif %}>{{ level }}</option>{% endfor %}
+</select></div></div>
+<div><label for="v3context">SNMP context <span class="muted">(необязательно)</span></label>
+<input id="v3context" name="snmp_v3_context" value="{{ v3.context }}" maxlength="64" autocomplete="off"></div>
+<div id="v3auth"><div class="row2"><div><label for="ap">Алгоритм аутентификации</label>
+<select name="snmp_v3_auth_protocol" id="ap">
+{% for proto in ('NONE','MD5','SHA','SHA224','SHA256','SHA384','SHA512') %}<option value="{{ proto }}" {% if v3.auth_protocol == proto %}selected{% endif %}>{{ proto if proto != 'NONE' else '— выберите —' }}</option>{% endfor %}
+</select></div><div><label for="ak">Ключ аутентификации</label>
+<input type="password" name="snmp_v3_auth_key" id="ak" value="" maxlength="256" autocomplete="new-password" placeholder="{% if v3.has_auth_key %}сохранён — пусто = не менять{% else %}не короче 8 символов{% endif %}">
+<small>{% if v3.has_auth_key %}Ключ сохранён в зашифрованном виде и здесь не показывается.{% else %}Ключ будет сохранён только в зашифрованном виде.{% endif %}</small>
+</div></div></div>
+<div id="v3priv"><div class="row2"><div><label for="pp">Алгоритм шифрования</label>
+<select name="snmp_v3_priv_protocol" id="pp">
+{% for proto, label in (('NONE','— выберите —'),('DES','DES'),('3DES','3DES'),('AES128','AES-128'),('AES192','AES-192 (Cisco/Reeder)'),('AES256','AES-256 (Cisco/Reeder)'),('AES192BLMT','AES-192 (Blumenthal)'),('AES256BLMT','AES-256 (Blumenthal)')) %}<option value="{{ proto }}" {% if v3.priv_protocol == proto %}selected{% endif %}>{{ label }}</option>{% endfor %}
+</select></div><div><label for="pk">Ключ шифрования</label>
+<input type="password" name="snmp_v3_priv_key" id="pk" value="" maxlength="256" autocomplete="new-password" placeholder="{% if v3.has_priv_key %}сохранён — пусто = не менять{% else %}не короче 8 символов{% endif %}">
+<small>{% if v3.has_priv_key %}Ключ сохранён в зашифрованном виде и здесь не показывается.{% else %}Для authPriv ключ шифрования обязателен.{% endif %}</small>
+</div></div></div>
+<p><button class="btn" type="button" id="snmp-test">Проверить SNMP-соединение</button></p>
+<div id="snmp-test-result" class="muted" role="status" aria-live="polite"></div>
+<small>Для v3 используются USM и UDP. noAuthNoPriv — без аутентификации и шифрования; authNoPriv — только аутентификация; authPriv — оба механизма. Секреты не включаются в экспорт.</small>
+</div>
 <small>На свиче должен быть включён SNMP и разрешён доступ с адреса этого сервера. Порты для контроля выбираются кнопкой «Порты» в таблице.</small>
 <label>Порт MikroTik, куда включён свич <span class="muted">(необязательно)</span></label>
 <input name="mt_uplink" list="mtports" value="{{ sw.mt_uplink or '' }}" placeholder="например ether3">
@@ -55,11 +82,25 @@
 {% endif %}</div>
 
 <script>
+function updV3(){var level=document.getElementById('sl').value;
+document.getElementById('v3auth').style.display=level=='noAuthNoPriv'?'none':'block';
+document.getElementById('v3priv').style.display=level=='authPriv'?'block':'none';
+if(level!='noAuthNoPriv'&&document.getElementById('ap').value=='NONE')document.getElementById('ap').value='SHA';
+if(level=='authPriv'&&document.getElementById('pp').value=='NONE')document.getElementById('pp').value='AES128';}
 function upd(){var t=document.getElementById('ct').value;
 document.getElementById('pw').style.display=(t=='ping')?'none':'block';
 document.getElementById('pl').textContent=(t=='tcp')?'TCP-порт':'UDP-порт SNMP (пусто = 161)';
-document.getElementById('sn').style.display=(t=='snmp')?'block':'none';}
+document.getElementById('sn').style.display=(t=='snmp')?'block':'none';
+var v3=t=='snmp'&&document.getElementById('sv').value=='3';
+document.getElementById('v3cfg').style.display=v3?'block':'none';
+document.getElementById('v12').style.display=v3?'none':'block';updV3();}
 upd();
+document.getElementById('snmp-test').addEventListener('click',async function(){
+var out=document.getElementById('snmp-test-result'),button=this;button.disabled=true;out.textContent='Проверка…';
+try{var response=await fetch('{{ url_for("ports_diag", sid=sw.id) }}?connection=1',{headers:{'Accept':'application/json'}});
+var data=await response.json();out.textContent=(data.verdict||'Проверка завершена')+'\n'+(data.probes||[]).map(function(p){return p.name+': '+p.detail;}).join('\n');
+out.style.whiteSpace='pre-wrap';}catch(e){out.textContent='Не удалось выполнить проверку: '+e.message;}finally{button.disabled=false;}
+});
 {% if uptime_pts %}
 (function(){
 var pts=[{% for p in uptime_pts %}{ts:"{{p.ts}}",ok:{{p.ok}},lat:{{p.latency_ms or 0}}}{% if not loop.last %},{% endif %}{% endfor %}];

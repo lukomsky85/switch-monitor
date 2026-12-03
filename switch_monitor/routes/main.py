@@ -22,6 +22,8 @@ from ..presentation import ICONS
 from ..reports import daily_report_text
 from ..security import admin_required, auth, operator_required
 from ..snmp import SNMP_TRAP_PORT
+from ..snmpv3 import (SnmpCredentialError, empty_v3_config, normalize_v3_config,
+                      safe_v3_view)
 from ..topology import parent_chain
 
 def parse_line(line):
@@ -77,14 +79,24 @@ def import_config(data, mode, with_settings):
                 port = None
             comm = ver = watch = None
             if ctype == "snmp":
-                comm = str(it.get("snmp_community") or "public").strip() or "public"
+                ver = 0 if str(it.get("snmp_version", 1)) == "0" else 3 if str(it.get("snmp_version", 1)) == "3" else 1
+                comm = (str(it.get("snmp_community") or "public").strip() or "public") if ver != 3 else None
                 watch = ",".join(str(int(x)) for x in str(it.get("watch_ports") or "").split(",")
                                  if x.strip().isdigit()) or None
-            ver = 0 if str(it.get("snmp_version", 1)) == "0" else 1
+            else:
+                ver = 1
+            v3 = normalize_v3_config({
+                "snmp_v3_user": it.get("snmp_v3_user", ""),
+                "snmp_v3_level": it.get("snmp_v3_level", "noAuthNoPriv"),
+                "snmp_v3_auth_protocol": it.get("snmp_v3_auth_protocol", "SHA"),
+                "snmp_v3_priv_protocol": it.get("snmp_v3_priv_protocol", "AES128"),
+                "snmp_v3_context": it.get("snmp_v3_context", ""),
+            }, allow_missing_keys=True) if ver == 3 else empty_v3_config()
             enabled = 0 if str(it.get("enabled", 1)).lower() in ("0", "false") else 1
             uplink = re.sub(r"[^\w.\-/ ]", "", str(it.get("mt_uplink") or "")).strip()[:40] or None
-            clean.append((str(it.get("name") or ip).strip()[:100], ip, ctype, port, enabled, comm, ver, watch, uplink))
-        except (KeyError, ValueError, TypeError, AttributeError):
+            clean.append((str(it.get("name") or ip).strip()[:100], ip, ctype, port, enabled,
+                          comm, ver, watch, uplink, *v3.values()))
+        except (KeyError, ValueError, TypeError, AttributeError, SnmpCredentialError):
             bad += 1
     added = skipped = 0
     applied = False
@@ -100,7 +112,9 @@ def import_config(data, mode, with_settings):
                 continue
             seen.add(key)
             c.execute("INSERT INTO switches(name, ip, check_type, port, enabled, snmp_community, "
-                      "snmp_version, watch_ports, mt_uplink) VALUES(?,?,?,?,?,?,?,?,?)", row)
+                      "snmp_version, watch_ports, mt_uplink, snmp_v3_user, snmp_v3_level, "
+                      "snmp_v3_auth_protocol, snmp_v3_auth_key, snmp_v3_priv_protocol, "
+                      "snmp_v3_priv_key, snmp_v3_context) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
             added += 1
         st = data.get("settings")
         if with_settings and isinstance(st, dict):
@@ -219,6 +233,10 @@ def config_import():
         msg += f", не распознано записей {bad}"
     if applied:
         msg += ", настройки загружены"
+    if any(isinstance(item, dict) and str(item.get("snmp_version")) == "3"
+           and item.get("snmp_v3_level", "noAuthNoPriv") != "noAuthNoPriv"
+           for item in data.get("switches", [])):
+        msg += "; ключи SNMPv3 не переносятся — введите их в карточках устройств"
     flash(msg)
     return redirect(url_for("index"))
 
@@ -288,8 +306,16 @@ def edit(sid):
                 flash("Укажите порт от 1 до 65535")
                 return redirect(url_for("edit", sid=sid))
             port = int(p)
-        comm = (request.form.get("snmp_community", "").strip() or "public") if ctype == "snmp" else None
-        ver = 0 if request.form.get("snmp_version") == "0" else 1
+        ver_raw = request.form.get("snmp_version", "1")
+        ver = 0 if ver_raw == "0" else 3 if ver_raw == "3" else 1
+        if ctype != "snmp":
+            ver = 1
+        comm = (request.form.get("snmp_community", "").strip() or "public") if ctype == "snmp" and ver != 3 else None
+        try:
+            v3 = normalize_v3_config(request.form, existing=sw) if ctype == "snmp" and ver == 3 else empty_v3_config()
+        except SnmpCredentialError as exc:
+            flash(str(exc))
+            return redirect(url_for("edit", sid=sid))
         enabled = 1 if request.form.get("enabled") else 0
         old_ver = 1 if sw["snmp_version"] is None else sw["snmp_version"]
         # Родительский свич (зависимости) — None или валидный id, не циклический
@@ -299,17 +325,20 @@ def edit(sid):
             pid = int(parent_raw)
             if pid != sid and pid not in parent_chain(sid):  # защита от циклов
                 parent_id = pid
+        v3_changed = ctype == "snmp" and any(v3[key] != sw[key] for key in v3)
         changed = (ip != sw["ip"] or ctype != sw["check_type"] or port != sw["port"]
                    or enabled != sw["enabled"] or comm != sw["snmp_community"]
-                   or (ctype == "snmp" and ver != old_ver)
+                   or (ctype == "snmp" and ver != old_ver) or v3_changed
                    or parent_id != sw["parent_id"])
         if changed:
-            # сбрасываем состояние, чтобы не было ложных уведомлений
+            # Сбрасываем состояние, чтобы не было ложных уведомлений.
             q("UPDATE switches SET name=?, ip=?, check_type=?, port=?, enabled=?, snmp_community=?, "
-              "snmp_version=?, watch_ports=?, parent_id=?, status='unknown', fail_count=0, last_uptime=NULL, "
-              "port_state=NULL WHERE id=?",
+              "snmp_version=?, watch_ports=?, parent_id=?, snmp_v3_user=?, snmp_v3_level=?, "
+              "snmp_v3_auth_protocol=?, snmp_v3_auth_key=?, snmp_v3_priv_protocol=?, "
+              "snmp_v3_priv_key=?, snmp_v3_context=?, status='unknown', fail_count=0, "
+              "last_uptime=NULL, port_state=NULL WHERE id=?",
               (name, ip, ctype, port, enabled, comm, ver,
-               sw["watch_ports"] if ctype == "snmp" else None, parent_id, sid))
+               sw["watch_ports"] if ctype == "snmp" else None, parent_id, *v3.values(), sid))
         else:
             q("UPDATE switches SET name=? WHERE id=?", (name, sid))
         uplink = re.sub(r"[^\w.\-/ ]", "", request.form.get("mt_uplink", "")).strip()[:40] or None
@@ -339,7 +368,7 @@ def edit(sid):
     if len(pts) > 300:
         step = len(pts) // 300
         pts = pts[::step]
-    return render_template("edit.html", sw=sw, mt_ports=mt_ports_summary(),
+    return render_template("edit.html", sw=sw, v3=safe_v3_view(sw), mt_ports=mt_ports_summary(),
                            parent_candidates=candidates, parent_id=sw["parent_id"],
                            uptime_pct=uptime_pct, avg_lat=avg_lat, uptime_pts=pts,
                            total_pts=total)

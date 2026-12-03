@@ -100,7 +100,11 @@ def ports_diag(sid):
     if not sw or sw["check_type"] != "snmp":
         return jsonify(ok=False), 404
     s = get_settings()
-    probes = snmp_diag(sw)
+    probes = snmp_diag(sw, connection_only=request.args.get("connection") == "1")
+    if request.args.get("connection") == "1":
+        ok = any(p["key"] == "uptime" and p["st"] == "ok" for p in probes)
+        return jsonify(ok=ok, probes=probes,
+                       verdict="SNMP-соединение установлено" if ok else "SNMP-соединение не установлено")
     mt_on = s["mt_enabled"] == "1" and bool(s["mt_host"].strip())
     info, why = behind_switch(sw) if mt_on else (None, "")
     macs, guess = sorted(switch_macs(sw)), sorted(switch_macs_guess(sw) - switch_macs(sw))

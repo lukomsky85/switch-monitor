@@ -1,4 +1,4 @@
-"""SNMP v1/v2c: BER-кодирование, запросы и обход таблиц."""
+"""SNMP v1/v2c BER и SNMPv3 USM: запросы и обход таблиц."""
 import os
 import random
 import socket
@@ -270,8 +270,20 @@ def _parse_response(data, rid):
     return out
 
 
-def snmp_request(host, community, oids, port=161, version=1, pdu=0xA0, timeout=2.0, retries=1, bulk=0):
-    """GET (0xA0), GETNEXT (0xA1) или GETBULK (0xA5, только v2c). Возвращает [(oid, значение), ...]."""
+def _is_v3(version):
+    return str(version) == "3"
+
+
+def snmp_request(host, community, oids, port=161, version=1, pdu=0xA0, timeout=2.0, retries=1, bulk=0, v3=None):
+    """GET, GETNEXT или GETBULK. Для v3 передаётся словарь USM в ``v3``."""
+    if _is_v3(version):
+        if not v3:
+            raise SnmpError("не задана конфигурация SNMPv3")
+        from .snmp_v3 import SnmpV3Error, request as request_v3
+        try:
+            return request_v3(host, port, oids, v3, pdu, timeout, retries, bulk)
+        except SnmpV3Error as exc:
+            raise SnmpError(str(exc)) from exc
     rid = random.randint(1, 0x7FFFFFFF)
     msg = _build(rid, community, oids, version, pdu, bulk)
     fam, typ, proto, _canon, addr = socket.getaddrinfo(host, int(port), type=socket.SOCK_DGRAM)[0]
@@ -299,13 +311,13 @@ def snmp_request(host, community, oids, port=161, version=1, pdu=0xA0, timeout=2
         sock.close()
 
 
-def snmp_walk_ifaces(host, community, port=161, version=1):
+def snmp_walk_ifaces(host, community, port=161, version=1, v3=None):
     """Список интерфейсов: {ifIndex: {'descr': ..., 'status': 1|2|...}}."""
     bases = [OID_IFDESCR, OID_IFSTATUS]
     cur, rows = list(bases), {}
     for _ in range(400):
         try:
-            vb = snmp_request(host, community, cur, port, version, pdu=0xA1)
+            vb = snmp_request(host, community, cur, port, version, pdu=0xA1, v3=v3)
         except SnmpError:
             if rows:
                 break                         # SNMP v1: конец таблицы = ошибка noSuchName
@@ -337,12 +349,12 @@ OID_DFDB_STATUS = "1.3.6.1.2.1.17.4.3.1.3"
 OID_BPORT_IF = "1.3.6.1.2.1.17.1.4.1.2"           # dot1dBasePortIfIndex: номер порта моста → ifIndex
 
 
-def snmp_walk_cols(host, community, bases, port=161, version=1, max_rows=4000, deadline=25):
-    """Параллельный обход колонок одной таблицы (v2c — через GETBULK, v1 — GETNEXT).
+def snmp_walk_cols(host, community, bases, port=161, version=1, max_rows=4000, deadline=25, v3=None):
+    """Параллельный обход колонок (v2c/v3 — GETBULK, v1 — GETNEXT).
     Возвращает ({суффикс_индекса: [значения по колонкам]}, обрезано_ли)."""
     n = len(bases)
     cur, rows, partial = list(bases), {}, False
-    use_bulk = int(version) == 1               # GETBULK есть только в v2c
+    use_bulk = int(version) in (1, 3)         # GETBULK есть в v2c и v3
     t_end = time.time() + deadline
     if use_bulk and n > 1:
         # GETBULK возвращает повторения каждой запрошенной колонки отдельно, а не
@@ -355,7 +367,7 @@ def snmp_walk_cols(host, community, bases, port=161, version=1, max_rows=4000, d
                 return {}, True
             col, col_partial = snmp_walk_cols(
                 host, community, [base], port, version, max_rows=max_rows,
-                deadline=remaining)
+                deadline=remaining, v3=v3)
             cols.append(col)
             if col_partial:
                 partial = True
@@ -368,9 +380,9 @@ def snmp_walk_cols(host, community, bases, port=161, version=1, max_rows=4000, d
             break
         try:
             if use_bulk:
-                vb = snmp_request(host, community, cur, port, 1, pdu=0xA5, bulk=10)
+                vb = snmp_request(host, community, cur, port, int(version), pdu=0xA5, bulk=10, v3=v3)
             else:
-                vb = snmp_request(host, community, cur, port, int(version), pdu=0xA1)
+                vb = snmp_request(host, community, cur, port, int(version), pdu=0xA1, v3=v3)
         except SnmpError:
             if use_bulk and not rows:
                 use_bulk = False              # простой свич не умеет/глючит с GETBULK — идём по одной строке
@@ -394,3 +406,41 @@ def snmp_walk_cols(host, community, bases, port=161, version=1, max_rows=4000, d
         if done or not progressed:
             break
     return rows, partial
+
+
+def _switch_target(sw):
+    """Старые записи без v3-полей остаются валидными sqlite.Row/dict."""
+    def get(key, default=None):
+        if isinstance(sw, dict):
+            return sw.get(key, default)
+        try:
+            return sw[key]
+        except (IndexError, KeyError):
+            return default
+
+    version = 1 if get("snmp_version") is None else int(get("snmp_version"))
+    credentials = None
+    community = get("snmp_community") or "public"
+    if version == 3:
+        from .snmpv3 import SnmpCredentialError, credentials_for_switch
+        try:
+            credentials = credentials_for_switch(sw)
+        except SnmpCredentialError as exc:
+            raise SnmpError(str(exc)) from exc
+        community = ""
+    return get("ip"), community, int(get("port") or 161), version, credentials
+
+
+def snmp_request_for(sw, oids, **kwargs):
+    host, community, port, version, credentials = _switch_target(sw)
+    return snmp_request(host, community, oids, port, version, v3=credentials, **kwargs)
+
+
+def snmp_walk_ifaces_for(sw):
+    host, community, port, version, credentials = _switch_target(sw)
+    return snmp_walk_ifaces(host, community, port, version, v3=credentials)
+
+
+def snmp_walk_cols_for(sw, bases, **kwargs):
+    host, community, port, version, credentials = _switch_target(sw)
+    return snmp_walk_cols(host, community, bases, port, version, v3=credentials, **kwargs)

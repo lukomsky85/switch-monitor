@@ -28,6 +28,7 @@ CLUSTER_HELPER="/usr/local/sbin/switch-monitor-cluster-enable"
 CLUSTER_ENABLE_UNIT="/etc/systemd/system/switch-monitor-cluster-enable.service"
 CLUSTER_ENABLE_PATH="/etc/systemd/system/switch-monitor-cluster.path"
 NEW_CLUSTER_SECRET=""
+NEW_SNMPV3_KEY=""
 NEW_VRRP_PASS=""
 
 if [[ $EUID -ne 0 ]]; then
@@ -237,6 +238,10 @@ EOF
 else
     set_env "PORT" "${PORT}"
 fi
+if ! grep -q '^SNMPV3_KEY=' "${ENV_FILE}"; then
+    NEW_SNMPV3_KEY="$(rand 48)"
+    set_env "SNMPV3_KEY" "${NEW_SNMPV3_KEY}"
+fi
 CUR_PORT="$(grep -E '^PORT=' "${ENV_FILE}" | cut -d= -f2)"
 
 # ───────────────── миграция со старой общей БД ─────────────────
@@ -286,6 +291,18 @@ configure_cluster() {
     set_env "CLUSTER_NODE_ID" "$(hostname)"
     set_env "CLUSTER_PEERS" "$([[ -n "$peer" ]] && echo "http://${peer}:${PORT}" || true)"
     set_env "CLUSTER_SECRET" "${secret}"
+    if [[ "$role" == "slave" ]]; then
+        local snmp_key="${SNMPV3_KEY:-}"
+        if [[ -z "$snmp_key" ]]; then
+            read -rsp "SNMPV3_KEY с primary-узла: " snmp_key
+            echo
+        fi
+        if [[ ${#snmp_key} -lt 16 ]]; then
+            echo "✖ SNMPV3_KEY должен содержать не меньше 16 символов и совпадать на обоих узлах" >&2
+            exit 1
+        fi
+        set_env "SNMPV3_KEY" "${snmp_key}"
+    fi
     set_env "CLUSTER_REPLICATION_INTERVAL" "${CLUSTER_REPLICATION_INTERVAL:-30}"
     set_env "CLUSTER_REPLICATION_TIMEOUT" "${CLUSTER_REPLICATION_TIMEOUT:-60}"
     set_env "CLUSTER_ROLE_FILE" "${DATA_DIR}/cluster-role"
@@ -525,6 +542,9 @@ fi
 if [[ -n "${NEW_CLUSTER_SECRET}" ]]; then
     echo
     echo " CLUSTER_SECRET для standby: ${NEW_CLUSTER_SECRET}"
+fi
+if [[ "$MODE" == "master" && -n "${NEW_SNMPV3_KEY}" ]]; then
+    echo " SNMPV3_KEY для standby:    ${NEW_SNMPV3_KEY}"
 fi
 if [[ -n "${NEW_VRRP_PASS}" ]]; then
     echo " Пароль VRRP для standby:    ${NEW_VRRP_PASS}"

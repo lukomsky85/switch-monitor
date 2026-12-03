@@ -16,7 +16,7 @@ from .db import get_settings, now, q, set_setting
 from .notifications import notify
 from .oui import oui_lookup
 from .state import task_heartbeat
-from .snmp import OID_BPORT_IF, OID_DFDB_PORT, OID_DFDB_STATUS, OID_IFINDEX_PREFIX, OID_QFDB_PORT, OID_QFDB_STATUS, SNMP_TRAP_PORT, SnmpError, TRAP_OID_AUTHFAIL, TRAP_OID_COLDSTART, TRAP_OID_EGPNEIGHBORLOSS, TRAP_OID_LINKDOWN, TRAP_OID_LINKUP, TRAP_OID_SYSUPTIME, TRAP_OID_VAR, TRAP_OID_WARMSTART, UBNT_OID_AIRMAXAC, UBNT_OID_RADIO_CCQ, UBNT_OID_RADIO_ESSID, UBNT_OID_RADIO_FREQ, UBNT_OID_RADIO_MAC, UBNT_OID_RADIO_MODE, UBNT_OID_RADIO_NOISE, UBNT_OID_RADIO_RSSI, UBNT_OID_RADIO_RXRATE, UBNT_OID_RADIO_TABLE, UBNT_OID_RADIO_TXPOWER, UBNT_OID_RADIO_TXRATE, V1_GENERIC_TRAPS, _dec_oid, _decode_value, _read, decode_text, snmp_request, snmp_walk_cols
+from .snmp import OID_BPORT_IF, OID_DFDB_PORT, OID_DFDB_STATUS, OID_IFINDEX_PREFIX, OID_QFDB_PORT, OID_QFDB_STATUS, SNMP_TRAP_PORT, SnmpError, TRAP_OID_AUTHFAIL, TRAP_OID_COLDSTART, TRAP_OID_EGPNEIGHBORLOSS, TRAP_OID_LINKDOWN, TRAP_OID_LINKUP, TRAP_OID_SYSUPTIME, TRAP_OID_VAR, TRAP_OID_WARMSTART, UBNT_OID_AIRMAXAC, UBNT_OID_RADIO_CCQ, UBNT_OID_RADIO_ESSID, UBNT_OID_RADIO_FREQ, UBNT_OID_RADIO_MAC, UBNT_OID_RADIO_MODE, UBNT_OID_RADIO_NOISE, UBNT_OID_RADIO_RSSI, UBNT_OID_RADIO_RXRATE, UBNT_OID_RADIO_TABLE, UBNT_OID_RADIO_TXPOWER, UBNT_OID_RADIO_TXRATE, V1_GENERIC_TRAPS, _dec_oid, _decode_value, _read, decode_text, snmp_request_for, snmp_walk_cols_for
 from .topology import is_in_maintenance, is_parent_down
 
 FDB_CACHE = {}
@@ -160,8 +160,7 @@ def switch_macs(sw):
         return hit[1]
     macs = set()
     try:
-        rows, _ = snmp_walk_cols(sw["ip"], sw["snmp_community"] or "public", [OID_IFPHYS], sw["port"] or 161,
-                                 1 if sw["snmp_version"] is None else sw["snmp_version"], max_rows=80, deadline=6)
+        rows, _ = snmp_walk_cols_for(sw, [OID_IFPHYS], max_rows=80, deadline=6)
         for vals in rows.values():
             raw = getattr(vals[0], "raw", b"")
             if len(raw) == 6 and any(raw):
@@ -255,23 +254,40 @@ def record_behind(sw):
         c.close()
 
 
-def snmp_diag(sw):
-    """Что именно отдаёт свич: модель, GETBULK, таблицы MAC (Q-BRIDGE / BRIDGE), ветка D-Link."""
-    host, comm = sw["ip"], sw["snmp_community"] or "public"
-    port = sw["port"] or 161
-    ver = 1 if sw["snmp_version"] is None else sw["snmp_version"]
+def snmp_diag(sw, connection_only=False):
+    """Проверка USM/SNMP и необязательная диагностика GETBULK/FDB/Ubiquiti."""
+    ver = 1 if sw["snmp_version"] is None else int(sw["snmp_version"])
     out = []
 
     def add(key, name, oid, st, detail):
         out.append({"key": key, "name": name, "oid": oid, "st": st, "detail": detail})
+    if ver == 3:
+        from .snmpv3 import safe_v3_view
+        v3 = safe_v3_view(sw)
+        detail = f"USM {v3['level']}; пользователь: {v3['user'] or 'не задан'}"
+        if v3["level"] != "noAuthNoPriv":
+            detail += f"; auth: {v3['auth_protocol']}"
+        if v3["level"] == "authPriv":
+            detail += f"; priv: {v3['priv_protocol']}"
+        add("security", "Параметры SNMPv3 (ключи скрыты)", "—", "ok", detail)
     try:
-        vb = snmp_request(host, comm, ["1.3.6.1.2.1.1.1.0"], port, ver)
+        vb = snmp_request_for(sw, ["1.3.6.1.2.1.1.1.0"])
         add("descr", "Модель (sysDescr)", "1.3.6.1.2.1.1.1.0", "ok", str(vb[0][1])[:140])
     except Exception as e:  # noqa: BLE001
         add("descr", "Модель (sysDescr)", "1.3.6.1.2.1.1.1.0", "err", str(e)[:160])
-    if int(ver) == 1:
+    if connection_only:
         try:
-            snmp_request(host, comm, [OID_QFDB_PORT], port, 1, pdu=0xA5, bulk=3, timeout=2.0, retries=0)
+            from .snmp import OID_UPTIME
+            vb = snmp_request_for(sw, [OID_UPTIME])
+            value = dict(vb).get(OID_UPTIME)
+            add("uptime", "Доступность (sysUpTime)", OID_UPTIME, "ok",
+                f"ответ получен; uptime: {value} TimeTicks")
+        except Exception as e:  # noqa: BLE001
+            add("uptime", "Доступность (sysUpTime)", OID_UPTIME, "err", str(e)[:160])
+        return out
+    if ver in (1, 3):
+        try:
+            snmp_request_for(sw, [OID_QFDB_PORT], pdu=0xA5, bulk=3, timeout=2.0, retries=0)
             add("bulk", "GETBULK (быстрое чтение таблиц)", "—", "ok", "поддерживается")
         except Exception as e:  # noqa: BLE001
             add("bulk", "GETBULK (быстрое чтение таблиц)", "—", "empty", "не работает (" + str(e)[:80] + ") — читаю по одной строке")
@@ -280,7 +296,7 @@ def snmp_diag(sw):
                            ("m", "Порты моста → ifIndex", OID_BPORT_IF),
                            ("v", "Ветка D-Link (enterprises.171)", "1.3.6.1.4.1.171")):
         try:
-            rows, partial = snmp_walk_cols(host, comm, [oid], port, ver, max_rows=50, deadline=8)
+            rows, partial = snmp_walk_cols_for(sw, [oid], max_rows=50, deadline=8)
             if rows:
                 add(key, name, oid, "ok", f"записей: {len(rows)}{'+' if partial else ''}; пример индекса: {next(iter(rows))}")
             else:
@@ -295,7 +311,7 @@ def snmp_diag(sw):
         for key, name, oid in (("u1", "Ubiquiti airMAX radio table (ubntRadioEntry)", UBNT_OID_RADIO_TABLE),
                                ("u2", "Ubiquiti airMAX AC sub-tree", UBNT_OID_AIRMAXAC)):
             try:
-                rows, partial = snmp_walk_cols(host, comm, [oid], port, ver, max_rows=20, deadline=8)
+                rows, partial = snmp_walk_cols_for(sw, [oid], max_rows=20, deadline=8)
                 if rows:
                     sample = "; ".join(f"{k}={v}" for k, v in list(rows.items())[:3])
                     add(key, name, oid, "ok", f"записей: {len(rows)}{'+' if partial else ''}; пример: {sample[:120]}")
@@ -323,7 +339,10 @@ def snmp_diag(sw):
 def diag_verdict(probes, mt_on, info=None, why=""):
     by = {p["key"]: p for p in probes}
     if by["descr"]["st"] != "ok":
-        return "Свич не отвечает по SNMP: проверьте community, версию (v1/v2c), порт и разрешённые адреса на самом свиче."
+        ver = 1 if sw["snmp_version"] is None else sw["snmp_version"]
+    if ver == 3:
+        return "Свич не отвечает по SNMPv3: проверьте USM-пользователя, security level, алгоритмы и ключи, context, порт и разрешённые адреса."
+    return "Свич не отвечает по SNMP: проверьте community, версию (v1/v2c), порт и разрешённые адреса на самом свиче."
     if by["q"]["st"] == "ok" or by["d"]["st"] == "ok":
         return "Таблица MAC по SNMP доступна. Если на странице её нет — нажмите «Обновить MAC» и проверьте, что в настройках включена история/интеграция."
     t = ("Свич отвечает по SNMP, но не публикует таблицу MAC ни в Q-BRIDGE, ни в BRIDGE-MIB. "
@@ -390,22 +409,19 @@ def get_fdb(sw, force=False):
     hit = FDB_CACHE.get(sw["id"])
     if hit and not force and time.time() - hit[0] < 20:
         return hit[1]
-    host, comm = sw["ip"], sw["snmp_community"] or "public"
-    port = sw["port"] or 161
-    ver = 1 if sw["snmp_version"] is None else sw["snmp_version"]
     rows, partial, last_err = {}, False, None
     # Q-BRIDGE (с VLAN) → BRIDGE-MIB; если нет колонки статуса — только порты
     for bases in ([OID_QFDB_PORT, OID_QFDB_STATUS], [OID_QFDB_PORT],
                   [OID_DFDB_PORT, OID_DFDB_STATUS], [OID_DFDB_PORT]):
         try:
-            rows, partial = snmp_walk_cols(host, comm, bases, port, ver)
+            rows, partial = snmp_walk_cols_for(sw, bases)
         except SnmpError as e:
             last_err = e
             continue
         if rows:
             break
     try:
-        ifmap = {int(k): v[0] for k, v in snmp_walk_cols(host, comm, [OID_BPORT_IF], port, ver)[0].items()
+        ifmap = {int(k): v[0] for k, v in snmp_walk_cols_for(sw, [OID_BPORT_IF])[0].items()
                  if isinstance(v[0], int)}
     except (SnmpError, ValueError):
         ifmap = {}                            # нет таблицы — считаем, что номер порта моста = ifIndex
@@ -468,23 +484,19 @@ def read_ubnt_wireless(sw):
     """Читает беспроводные статистики airMAX (RSSI, CCQ, noise, tx/rx rate, ESSID).
     Возвращает dict {'type': 'airmax'|'airmax-ac', 'radios': [...]} или None.
     Вызывается только если устройство — airMAX (по sysDescr)."""
-    host = sw["ip"]
-    comm = sw["snmp_community"] or "public"
-    port = int(sw["port"] or 161)
-    ver = 1 if sw["snmp_version"] is None else int(sw["snmp_version"])
     bases = [UBNT_OID_RADIO_MODE, UBNT_OID_RADIO_FREQ, UBNT_OID_RADIO_ESSID,
              UBNT_OID_RADIO_RSSI, UBNT_OID_RADIO_CCQ, UBNT_OID_RADIO_TXPOWER,
              UBNT_OID_RADIO_NOISE, UBNT_OID_RADIO_TXRATE, UBNT_OID_RADIO_RXRATE,
              UBNT_OID_RADIO_MAC]
     try:
-        rows, _ = snmp_walk_cols(host, comm, bases, port, ver, max_rows=10, deadline=10)
+        rows, _ = snmp_walk_cols_for(sw, bases, max_rows=10, deadline=10)
     except SnmpError:
         return None
     if not rows:
         # Возможно airMAX AC — там другая структура OIDs. Пробуем обходом ветки 1.3
         try:
-            rows_ac, _ = snmp_walk_cols(host, comm, [UBNT_OID_AIRMAXAC], port, ver,
-                                        max_rows=50, deadline=10)
+            rows_ac, _ = snmp_walk_cols_for(sw, [UBNT_OID_AIRMAXAC],
+                                            max_rows=50, deadline=10)
         except SnmpError:
             rows_ac = {}
         if rows_ac:

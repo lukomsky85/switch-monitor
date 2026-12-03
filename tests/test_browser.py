@@ -224,3 +224,68 @@ def test_desktop_operations_cards_and_manual_refresh(browser, live_server):
         assert errors == []
     finally:
         context.close()
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_snmpv3_auth_priv_form_and_fast_diagnostic(
+        browser, live_server, switch_factory, monkeypatch, width):
+    from switch_monitor import network, snmp
+    from switch_monitor.db import q
+
+    sw = switch_factory(
+        name="SNMPv3 browser", snmp_version=3, snmp_v3_user="monitor",
+        snmp_v3_level="noAuthNoPriv", snmp_v3_auth_protocol="NONE",
+        snmp_v3_priv_protocol="NONE")
+
+    def fake_request(device, oids, **kwargs):
+        oid = oids[0]
+        return [(oid, 12345 if oid == snmp.OID_UPTIME else "Browser SNMPv3 switch")]
+
+    monkeypatch.setattr(network, "snmp_request_for", fake_request)
+    context = browser.new_context(viewport={"width": width, "height": 1100})
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        page.goto(f"{live_server}/login")
+        page.get_by_label("Логин").fill("tester")
+        page.get_by_label("Пароль", exact=True).fill("test-password")
+        page.get_by_role("button", name="Войти").click()
+        page.wait_for_load_state("networkidle")
+        page.goto(f"{live_server}/edit/{sw['id']}", wait_until="networkidle")
+        assert page.locator("#v3cfg").is_visible()
+        assert page.locator("#v12").is_hidden()
+        page.get_by_label("Уровень безопасности").select_option("authPriv")
+        assert page.locator("#v3auth").is_visible()
+        assert page.locator("#v3priv").is_visible()
+        page.get_by_label("Алгоритм аутентификации").select_option("SHA256")
+        page.get_by_label("Алгоритм шифрования").select_option("AES128")
+        page.get_by_label("Ключ аутентификации").fill("browser-auth-password")
+        page.get_by_label("Ключ шифрования").fill("browser-priv-password")
+        metrics = _viewport_metrics(page, width)
+        assert metrics["scrollWidth"] == width, metrics["offenders"]
+        page.get_by_role("button", name="Сохранить").click()
+        page.wait_for_load_state("networkidle")
+        stored = q("SELECT * FROM switches WHERE id=?", (sw["id"],), one=True)
+        assert stored["snmp_v3_level"] == "authPriv"
+        assert stored["snmp_v3_auth_protocol"] == "SHA256"
+        assert stored["snmp_v3_priv_protocol"] == "AES128"
+        assert "browser-auth-password" not in stored["snmp_v3_auth_key"]
+        assert "browser-priv-password" not in stored["snmp_v3_priv_key"]
+        assert page.get_by_label("Ключ аутентификации").input_value() == ""
+        assert page.get_by_label("Ключ шифрования").input_value() == ""
+
+        page.get_by_role("button", name="Проверить SNMP-соединение").click()
+        page.wait_for_function(
+            "document.querySelector('#snmp-test-result').textContent.includes('SNMP-соединение установлено')")
+        result = page.locator("#snmp-test-result").inner_text()
+        assert "Browser SNMPv3 switch" in result
+        body = page.locator("body").inner_text()
+        html = page.content()
+        assert "browser-auth-password" not in body and "browser-auth-password" not in html
+        assert "browser-priv-password" not in body and "browser-priv-password" not in html
+        assert stored["snmp_v3_auth_key"] not in html
+        assert stored["snmp_v3_priv_key"] not in html
+        assert errors == []
+    finally:
+        context.close()
