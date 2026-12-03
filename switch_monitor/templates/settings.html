@@ -58,7 +58,7 @@
 <p class="muted" style="margin-top:0">Счётчики ifInOctets/ifOutOctets, ifInErrors/ifOutErrors, ifInDiscards/ifOutDiscards. Для SNMP v2c используются 64-битные HC-счётчики.</p>
 <div class="grid2"><div>
 <label class="chk"><input type="checkbox" name="port_counters" {% if s.port_counters == '1' %}checked{% endif %}> Собирать счётчики на контролируемых портах</label>
-<label>Тревога, если новых ошибок за цикл больше</label><input type="number" name="port_err_threshold" value="{{ s.port_err_threshold }}">
+<label>Порог новых ошибок и отброшенных кадров за цикл</label><input type="number" name="port_err_threshold" value="{{ s.port_err_threshold }}">
 </div><div>
 <label>Предупреждение при загрузке от N% от ifSpeed</label><input type="number" name="port_speed_alert" value="{{ s.port_speed_alert }}" min="50" max="99">
 <small>Только для поднятых портов из списка «Следить».</small>

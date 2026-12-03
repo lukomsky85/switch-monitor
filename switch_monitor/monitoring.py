@@ -236,8 +236,38 @@ def _fmt_rate(bps):
     return f"{bps} бит/с"
 
 
+def _port_counter_alert(descr, ifx, label, dt, d_in_err, d_out_err, d_in_disc, d_out_disc):
+    """Различает физические ошибки и кадры, отброшенные коммутатором по другим причинам."""
+    errors = d_in_err + d_out_err
+    discards = d_in_disc + d_out_disc
+    elapsed = int(dt)
+    if errors and not discards:
+        return (f"⚠️ Ошибки приёма/передачи на порту {descr} (#{ifx}) свича {label}: "
+                f"+{errors} за {elapsed} с (in=+{d_in_err}, out=+{d_out_err}). "
+                f"Проверьте кабель, разъёмы, согласование скорости/duplex и физический порт.")
+    if discards and not errors:
+        if d_in_disc and not d_out_disc:
+            direction = "входящие"
+            counters = f"in=+{d_in_disc}"
+        elif d_out_disc and not d_in_disc:
+            direction = "исходящие"
+            counters = f"out=+{d_out_disc}"
+        else:
+            direction = "входящие и исходящие"
+            counters = f"in=+{d_in_disc}, out=+{d_out_disc}"
+        return (f"⚠️ Коммутатор отбрасывает {direction} кадры на порту {descr} (#{ifx}) "
+                f"свича {label}: +{discards} за {elapsed} с ({counters}). "
+                f"Ошибки приёма/передачи не обнаружены. Возможные причины: перегрузка, "
+                f"заполнение буферов, Storm Control, QoS/rate limit или фильтрация трафика.")
+    return (f"⚠️ Ошибки и отброшенные кадры на порту {descr} (#{ifx}) свича {label}: "
+            f"ошибки +{errors}, отброшено +{discards} за {elapsed} с "
+            f"(in_err=+{d_in_err}, out_err=+{d_out_err}, "
+            f"in_disc=+{d_in_disc}, out_disc=+{d_out_disc}). "
+            f"Проверьте кабель и физический порт, а также перегрузку, Storm Control и QoS.")
+
+
 def apply_port_counters(sw, counters, threshold):
-    """Сравнивает счётчики с предыдущим циклом, пишет в port_counters и алертит при росте ошибок."""
+    """Сравнивает счётчики с предыдущим циклом, пишет в port_counters и предупреждает об их росте."""
     s = get_settings()
     err_thr = max(1, int(s.get("port_err_threshold", "10") or 10))
     speed_alert_pct = max(50, min(99, int(s.get("port_speed_alert", "90") or 90)))
@@ -277,14 +307,12 @@ def apply_port_counters(sw, counters, threshold):
         d_out_err = max(0, cur["out_err"] - prev["out_errors"])
         d_in_disc = max(0, cur["in_disc"] - prev["in_discards"])
         d_out_disc = max(0, cur["out_disc"] - prev["out_discards"])
-        # Тревоги об ошибках
+        # Общий порог сохраняем, но не смешиваем физические ошибки и discards в тексте.
         total_err = d_in_err + d_out_err + d_in_disc + d_out_disc
         if total_err >= err_thr:
-            notify(f"⚠️ Ошибки на порту {cur['descr']} (#{ifx}) свича {label}: "
-                   f"+{total_err} за {int(dt)}с "
-                   f"(in_err=+{d_in_err}, out_err=+{d_out_err}, "
-                   f"in_disc=+{d_in_disc}, out_disc=+{d_out_disc}). "
-                   f"Проверьте кабель и порт.")
+            notify(_port_counter_alert(
+                cur["descr"], ifx, label, dt,
+                d_in_err, d_out_err, d_in_disc, d_out_disc))
         # Предупреждение о высокой загрузке
         speed = cur["speed"] or prev["speed_bps"] or 0
         if speed > 0:

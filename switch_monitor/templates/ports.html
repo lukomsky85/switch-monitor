@@ -68,7 +68,9 @@ fetch(MURL.replace('/macs','/counters'),{credentials:'same-origin'}).then(functi
 if(!d.ok){cells.forEach(function(td){td.innerHTML='<span class="muted">'+esc(d.err||'')+'</span>';});return;}
 cells.forEach(function(td){var k=td.dataset['if'],p=d.ports[k];if(!p){td.innerHTML='<span class="muted">—</span>';return;}
 var h='<div class="mono"><small><b>'+fmtRate(p.in_bps)+'</b> ↓ / <b>'+fmtRate(p.out_bps)+'</b> ↑</small>';
-if(p.d_in_err+p.d_out_err+p.d_in_disc+p.d_out_disc>0){h+=' <span class="chip">ошибки +'+(p.d_in_err+p.d_out_err+p.d_in_disc+p.d_out_disc)+'</span>';}
+var errs=p.d_in_err+p.d_out_err,discs=p.d_in_disc+p.d_out_disc;
+if(errs>0)h+=' <span class="chip" title="Ошибки приёма/передачи">ошибки +'+errs+'</span>';
+if(discs>0)h+=' <span class="chip" title="Отброшено коммутатором: перегрузка, Storm Control, QoS или фильтрация">отброшено +'+discs+'</span>';
 if(p.speed){var pct=Math.max(p.in_bps,p.out_bps)*100/p.speed;if(pct>=50)h+=' <span class="chip">'+Math.round(pct)+'%</span>';}
 h+='</div>';td.innerHTML=h;});}).catch(function(){cells.forEach(function(td){td.innerHTML='<span class="muted">—</span>';});});}
 loadMacs(false);
