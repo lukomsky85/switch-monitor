@@ -1,0 +1,19 @@
+{% extends "base.html" %}{% block body %}
+<div class="settings-head"><div><h2>Пользователи и безопасность</h2><p>Индивидуальные учётные записи, роли, активные сессии и история действий.</p></div><a class="btn" href="{{ url_for('audit_page') }}">Полный аудит</a></div>
+<section class="card"><h3>Добавить пользователя</h3>
+<form method="post" action="{{ url_for('user_create') }}" class="user-create">
+<div><label for="new-username">Логин</label><input id="new-username" name="username" required minlength="3" maxlength="64" autocomplete="off"></div>
+<div><label for="new-password">Пароль</label><input id="new-password" name="password" type="password" required minlength="12" maxlength="128" autocomplete="new-password"></div>
+<div><label for="new-role">Роль</label><select id="new-role" name="role">{% for role in roles %}<option value="{{ role }}">{{ role_labels[role] }}</option>{% endfor %}</select></div>
+<button class="primary" type="submit">Создать</button></form></section>
+<section class="card tablecard"><h3 class="h" style="padding:18px 18px 0">Учётные записи</h3><div class="scroll"><table><thead><tr><th>Пользователь</th><th>Роль</th><th>Новый пароль (необязательно)</th><th>Активен</th><th>Сессии</th><th>Действия</th></tr></thead><tbody>
+{% for user in users %}<tr><td><form id="user-edit-{{ user.id }}" method="post" action="{{ url_for('user_edit', user_id=user.id) }}"></form><b>{{ user.username }}</b><div class="sub">Создан {{ user.created_at }}<br>Последний вход: {{ user.last_login or 'ещё не было' }}</div></td><td><select form="user-edit-{{ user.id }}" name="role" aria-label="Роль {{ user.username }}">{% for role in roles %}<option value="{{ role }}" {% if user.role == role %}selected{% endif %}>{{ role_labels[role] }}</option>{% endfor %}</select></td><td><input form="user-edit-{{ user.id }}" name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" placeholder="Без изменения"></td><td><label class="chk"><input form="user-edit-{{ user.id }}" type="checkbox" name="enabled" {% if user.enabled %}checked{% endif %}> Да</label></td><td>{{ user.active_sessions }}</td><td><button form="user-edit-{{ user.id }}" class="primary" type="submit">Сохранить</button><form method="post" action="{{ url_for('user_revoke_sessions', user_id=user.id) }}"><button type="submit" title="Завершить все сессии">Завершить сессии</button></form></td></tr>{% endfor %}
+</tbody></table></div><p style="padding:0 18px"><small>Учётные записи не удаляются, чтобы сохранить историю аудита: вместо удаления отключите доступ. Нельзя отключить последнего администратора, свою запись или снять с себя роль администратора.</small></p></section>
+<section class="card"><h3>Матрица прав</h3><div class="scroll"><table class="role-matrix"><thead><tr><th>Возможность</th><th>Администратор</th><th>Оператор</th><th>Наблюдатель</th></tr></thead><tbody>
+<tr><td>Просмотр устройств, аналитики, инцидентов и журналов</td><td>✓</td><td>✓</td><td>✓</td></tr>
+<tr><td>ACK инцидентов, ручной опрос, подписи и выбор портов</td><td>✓</td><td>✓</td><td>—</td></tr>
+<tr><td>Устройства, настройки, резервные копии, обновления и кластер</td><td>✓</td><td>—</td><td>—</td></tr>
+<tr><td>Пользователи и аудит</td><td>✓</td><td>—</td><td>—</td></tr>
+</tbody></table></div></section>
+<section class="card tablecard"><h3 class="h" style="padding:18px 18px 0">Последние действия</h3>{% include "_audit_table.html" %}</section>
+{% endblock %}

@@ -34,6 +34,49 @@ def init_db():
         last_check TEXT,
         last_change TEXT
     );
+    CREATE TABLE IF NOT EXISTS users(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'viewer' CHECK(role IN ('admin','operator','viewer')),
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_login TEXT
+    );
+    CREATE TABLE IF NOT EXISTS sessions(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_hash TEXT NOT NULL UNIQUE,
+        user_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        last_seen TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        absolute_expires_at TEXT NOT NULL,
+        ip TEXT,
+        user_agent TEXT,
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id, expires_at);
+    CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
+    CREATE TABLE IF NOT EXISTS login_attempts(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL,
+        ip TEXT NOT NULL,
+        ts TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS login_attempts_lookup ON login_attempts(username, ip, ts);
+    CREATE TABLE IF NOT EXISTS audit_log(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT NOT NULL,
+        user_id INTEGER,
+        username TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT,
+        details TEXT,
+        ip TEXT
+    );
+    CREATE INDEX IF NOT EXISTS audit_log_time ON audit_log(ts, id);
+    CREATE INDEX IF NOT EXISTS audit_log_user ON audit_log(username, ts);
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS events(
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, text TEXT
@@ -202,6 +245,10 @@ def init_db():
               ((datetime.now() - timedelta(days=35)).strftime(TS_FMT),))
     c.commit()
     c.close()
+    # Импорт после фиксации схемы: сервис пользователей использует обычные q()-подключения.
+    from .users import bootstrap_admin, cleanup_auth_tables
+    bootstrap_admin()
+    cleanup_auth_tables()
 
 
 def get_settings():

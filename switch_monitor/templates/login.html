@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% block body %}
+<div class="login-shell"><div class="card">
+<h1>Вход в Switch Monitor</h1>
+<p class="muted">Мониторинг сетевой инфраструктуры и портовых инцидентов.</p>
+{% if error %}<div class="auth-error" role="alert">{{ error }}</div>{% endif %}
+<form method="post" action="{{ url_for('login') }}">
+<input type="hidden" name="next" value="{{ next_url }}">
+<label for="username">Логин</label>
+<input id="username" name="username" value="{{ username }}" required autofocus autocomplete="username" maxlength="64">
+<label for="password">Пароль</label>
+<input id="password" name="password" type="password" required autocomplete="current-password" maxlength="128">
+<button class="primary" type="submit">Войти</button>
+</form>
+<p><small>Сессия завершается после 12 часов бездействия и в любом случае через 7 дней. Не используйте общую учётную запись: назначьте каждому сотруднику собственную роль.</small></p>
+</div></div>
+{% endblock %}

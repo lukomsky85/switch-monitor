@@ -59,6 +59,7 @@ def test_fresh_schema_is_idempotent(isolated_db):
     required = {
         "switches", "port_counters", "port_counter_state", "port_incidents",
         "port_hourly", "port_link_history", "uptime_log",
+        "users", "sessions", "login_attempts", "audit_log",
     }
     tables = {
         r["name"] for r in q("SELECT name FROM sqlite_master WHERE type='table'")

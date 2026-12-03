@@ -1,0 +1,17 @@
+{% extends "base.html" %}{% block body %}
+<div class="settings-head"><div><h2>Учётная запись</h2><p>{{ current_user.username }} · {{ current_role_label }}</p></div></div>
+<div class="account-grid">
+<section class="card"><h3>Смена пароля</h3>
+<p class="muted">После смены текущая сессия сохранится, а остальные будут завершены.</p>
+<form method="post" action="{{ url_for('account_password') }}">
+<label for="current_password">Текущий пароль</label><input id="current_password" name="current_password" type="password" required autocomplete="current-password" maxlength="128">
+<label for="new_password">Новый пароль</label><input id="new_password" name="new_password" type="password" required minlength="12" maxlength="128" autocomplete="new-password">
+<label for="password_confirm">Повторите новый пароль</label><input id="password_confirm" name="password_confirm" type="password" required minlength="12" maxlength="128" autocomplete="new-password">
+<p><button class="primary" type="submit">Изменить пароль</button></p>
+</form></section>
+<section class="card"><h3>Активные сессии</h3>
+<p class="muted">Сеансы хранятся на сервере. Выход с другого устройства можно выполнить принудительно.</p>
+<div class="session-list">{% for s in sessions %}<div class="session-item"><b>{% if s.id == current_session_id %}Текущая сессия{% else %}Другая сессия{% endif %}</b><div><small>IP: {{ s.ip or '—' }} · последняя активность: {{ s.last_seen }}</small></div><div><small>Действует без активности до {{ s.expires_at }}; абсолютный предел {{ s.absolute_expires_at }}</small></div></div>{% else %}<p class="muted">Активные cookie-сессии не найдены. Текущий запрос авторизован через Basic Auth.</p>{% endfor %}</div>
+{% if sessions|length > 1 %}<form method="post" action="{{ url_for('account_revoke_others') }}"><p><button class="danger" type="submit">Завершить остальные сессии</button></p></form>{% endif %}
+</section></div>
+{% endblock %}

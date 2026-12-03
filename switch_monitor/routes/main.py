@@ -20,7 +20,7 @@ from ..monitoring import CHECK_LOCK, cycle, monitor_health, switch_list
 from ..network import TRAP_STATS, mt_ports_summary
 from ..presentation import ICONS
 from ..reports import daily_report_text
-from ..security import auth
+from ..security import admin_required, auth, operator_required
 from ..snmp import SNMP_TRAP_PORT
 from ..topology import parent_chain
 
@@ -170,7 +170,7 @@ def healthz_ready():
 
 
 @app.route("/api/check-now", methods=["POST"])
-@auth
+@operator_required
 def api_check_now():
     if CHECK_LOCK.locked():                   # проверка уже идёт — не ждём, отдаём текущее состояние
         return jsonify(switches=switch_list(), server_time=now(), busy=True)
@@ -179,7 +179,7 @@ def api_check_now():
 
 
 @app.route("/config/export")
-@auth
+@admin_required
 def config_export():
     data = {"app": "switch-monitor", "format": 1, "exported": now(),
             "switches": [{k: r[k] for k in CONFIG_FIELDS} for r in q("SELECT * FROM switches ORDER BY id")]}
@@ -192,7 +192,7 @@ def config_export():
 
 
 @app.route("/config/import", methods=["POST"])
-@auth
+@admin_required
 def config_import():
     f = request.files.get("file")
     if not f or not f.filename:
@@ -218,7 +218,7 @@ def config_import():
 
 
 @app.route("/add", methods=["POST"])
-@auth
+@admin_required
 def add():
     added, dups, bad = 0, 0, []
     for line in request.form.get("lines", "").splitlines():
@@ -248,7 +248,7 @@ def add():
 
 
 @app.route("/delete/<int:sid>", methods=["POST"])
-@auth
+@admin_required
 def delete(sid):
     close_incidents_for_switch(sid)
     q("DELETE FROM port_labels WHERE switch_id=?", (sid,))
@@ -261,7 +261,7 @@ def delete(sid):
 
 
 @app.route("/edit/<int:sid>", methods=["GET", "POST"])
-@auth
+@admin_required
 def edit(sid):
     sw = q("SELECT * FROM switches WHERE id=?", (sid,), one=True)
     if not sw:
@@ -340,14 +340,14 @@ def edit(sid):
 
 
 @app.route("/toggle/<int:sid>", methods=["POST"])
-@auth
+@admin_required
 def toggle(sid):
     q("UPDATE switches SET enabled = 1 - enabled, status='unknown', fail_count=0 WHERE id=?", (sid,))
     return redirect(url_for("index"))
 
 
 @app.route("/maintenance/<int:sid>", methods=["POST"])
-@auth
+@admin_required
 def maintenance(sid):
     """Включить/выключить режим обслуживания. Без аргумента — на 2 часа;?hours=N — на N часов;
     ?off — выключить."""

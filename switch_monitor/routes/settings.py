@@ -13,12 +13,12 @@ from ..monitoring import db_maintenance, db_stats, monitor_health
 from ..network import TRAP_STATS, update_clients
 from ..notifications import find_chats, mask_pass, mask_token, send_telegram
 from .cluster import cluster_enable_status
-from ..security import auth
+from ..security import admin_required
 from ..snmp import SNMP_TRAP_PORT
 from ..updates import _trigger_restart, git_apply_update_cluster, git_check_update, git_rollback_info, git_status_info
 
 @app.route("/api/db/maintenance", methods=["POST"])
-@auth
+@admin_required
 def api_db_maintenance():
     if not cluster_am_i_primary():
         return jsonify(ok=False, err="обслуживание БД доступно только на primary"), 409
@@ -41,7 +41,7 @@ def api_db_maintenance():
 
 
 @app.route("/api/update")
-@auth
+@admin_required
 def api_update():
     """Проверяет наличие обновлений в git-репозитории."""
     info = git_check_update()
@@ -50,7 +50,7 @@ def api_update():
 
 
 @app.route("/api/update/apply", methods=["POST"])
-@auth
+@admin_required
 def api_update_apply():
     """Обновляет все standby и primary до одного remote-коммита."""
     if not cluster_am_i_primary():
@@ -72,7 +72,7 @@ def api_update_apply():
 
 
 @app.route("/api/update/rollback", methods=["POST"])
-@auth
+@admin_required
 def api_update_rollback():
     """Откат всех узлов на локально сохранённый предыдущий коммит."""
     if not cluster_am_i_primary():
@@ -105,7 +105,7 @@ def save_mt_settings(f):
 
 
 @app.route("/settings/mikrotik-test", methods=["POST"])
-@auth
+@admin_required
 def settings_mt_test():
     save_mt_settings(request.form)
     if not get_settings()["mt_host"].strip():
@@ -117,7 +117,7 @@ def settings_mt_test():
 
 
 @app.route("/settings", methods=["GET", "POST"])
-@auth
+@admin_required
 def settings():
     if request.method == "POST":
         tok = request.form.get("tg_token", "").strip()
@@ -192,7 +192,7 @@ def settings():
 
 
 @app.route("/settings/chats", methods=["POST"])
-@auth
+@admin_required
 def settings_chats():
     chats, err = find_chats()
     if err:
@@ -207,7 +207,7 @@ def settings_chats():
 
 
 @app.route("/settings/test", methods=["POST"])
-@auth
+@admin_required
 def settings_test():
     ok, err = send_telegram("✅ Тестовое сообщение от Switch Monitor")
     flash("Сообщение отправлено в Telegram" if ok else f"Ошибка отправки: {err}")

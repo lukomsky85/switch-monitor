@@ -5,7 +5,7 @@
 <p>Доступность устройств, методы проверки и состояние портов.</p></div>
 <div class="dashboard-actions">
 <button type="button" class="btn" id="refresh">{{ icon('refresh') }} Обновить</button>
-<button type="button" class="btn primary" id="checknow" title="Опросить все свичи прямо сейчас">{{ icon('zap') }} Проверить сейчас</button>
+{% if can_operator %}<button type="button" class="btn primary" id="checknow" title="Опросить все свичи прямо сейчас">{{ icon('zap') }} Проверить сейчас</button>{% endif %}
 </div></div>
 <div class="status-overview" role="group" aria-label="Фильтр по состоянию">
 <button type="button" class="status-filter on" data-f="all" aria-pressed="true"><span class="metric-copy"><span class="l">Всего</span><span class="metric-hint">все устройства</span></span><span class="n" id="c-all">0</span></button>
@@ -32,16 +32,17 @@
 <th class="s" data-k="since" tabindex="0" scope="col" aria-sort="none">Состояние с<span class="arr"></span></th><th scope="col"><span class="sr-only">Действия</span></th></tr></thead>
 <tbody id="tb"></tbody></table></div><div class="empty" id="empty" hidden></div></div>
 </section>
-<details class="card addbox" id="addbox" {% if not data %}open{% endif %}><summary>{{ icon('plus') }} Добавить свичи</summary>
+{% if can_admin %}<details class="card addbox" id="addbox" {% if not data %}open{% endif %}><summary>{{ icon('plus') }} Добавить свичи</summary>
 <form method="post" action="{{ url_for('add') }}">
 <label style="margin-top:4px">По одному в строке</label>
 <textarea name="lines" rows="5" placeholder="Core-SW 10.0.0.1&#10;Корпус 2, этаж 3;10.0.2.13&#10;Web-SW 10.0.0.5 80&#10;Access-1 10.0.1.5 snmp:public"></textarea>
 <small>«Название IP» — ping · «Название IP порт» — TCP-порт · «Название IP snmp» или «snmp:community» — SNMP. Можно разделять «;».
 Список можно перенести из другой копии программы через Настройки → Перенос конфигурации.</small><br><br>
-<button class="primary">Добавить</button></form></details>
+<button class="primary">Добавить</button></form></details>{% endif %}
 <script>
 (function(){
 var DATA={{ data|tojson }};
+var ROLE={{ current_user.role|tojson }};
 var IC={{ icons|tojson }};
 function ic(n,c){return '<svg class="ic'+(c?' '+c:'')+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+IC[n]+'</svg>';}
 var U={api:{{ url_for('api_switches')|tojson }},check:{{ url_for('api_check_now')|tojson }},edit:{{ url_for('edit', sid=0)|tojson }},
@@ -111,8 +112,9 @@ return '<tr class="device-detail'+(open?' open':'')+'" id="details-'+s.id+'" ari
 (s.err?'<p class="detail-error dn"><b>Подробности:</b> '+esc(s.err)+'</p>':'')+'</div></div></div></td></tr>';}
 function actions(s){
 var name=esc(s.name),toggle=s.enabled?'Поставить на паузу':'Возобновить';
-return '<div class="acts">'+
-(s.type==='snmp'?'<a class="ib" href="'+u('ports',s.id)+'" title="Контролируемые порты: '+name+'" aria-label="Контролируемые порты: '+name+'">'+I.list+'</a>':'')+
+var ports=s.type==='snmp'?'<a class="ib" href="'+u('ports',s.id)+'" title="Контролируемые порты: '+name+'" aria-label="Контролируемые порты: '+name+'">'+I.list+'</a>':'';
+if(ROLE!=='admin')return '<div class="acts">'+ports+'</div>';
+return '<div class="acts">'+ports+
 '<a class="ib" href="'+u('edit',s.id)+'" title="Изменить: '+name+'" aria-label="Изменить: '+name+'">'+I.edit+'</a>'+
 '<button type="button" class="ib" data-act="toggle" data-id="'+s.id+'" title="'+toggle+': '+name+'" aria-label="'+toggle+': '+name+'">'+(s.enabled?I.pause:I.play)+'</button>'+
 '<button type="button" class="ib danger" data-act="remove" data-id="'+s.id+'" data-name="'+name+'" title="Удалить: '+name+'" aria-label="Удалить: '+name+'">'+I.trash+'</button></div>';}
@@ -134,7 +136,7 @@ var nm='<div class="nm">'+ic('switch','dev')+'<button type="button" class="switc
 return '<tr class="device-row '+eff(s)+(open?' expanded':'')+'" data-row-id="'+id+'"><td class="cell-name">'+nm+'</td><td class="cell-ip ip">'+esc(s.ip)+'</td><td class="cell-type">'+typeCell(s)+'</td><td class="cell-status">'+statusCell(s)+
 '</td><td class="cell-check" title="'+esc(s.last_check||'')+'">'+rel(s.check_ago)+'</td><td class="cell-since" title="'+esc(s.last_change||'')+'">'+(s.since===null?'—':dur(s.since))+'</td><td class="cell-actions">'+actions(s)+'</td></tr>'+detailRow(s);}).join('');
 var em=$('empty');em.hidden=rows.length>0;
-if(!rows.length)em.innerHTML=DATA.length?ic('search','empty-icon')+'<h3>Ничего не найдено</h3><p>Измените запрос или сбросьте выбранный фильтр.</p><button type="button" class="btn" data-clear-filters>Сбросить фильтры</button>':ic('switch','empty-icon')+'<h3>Свичей пока нет</h3><p>Добавьте первое устройство вручную или импортируйте конфигурацию.</p><a class="btn primary" href="#addbox" data-open-add>Добавить свич</a>';
+if(!rows.length)em.innerHTML=DATA.length?ic('search','empty-icon')+'<h3>Ничего не найдено</h3><p>Измените запрос или сбросьте выбранный фильтр.</p><button type="button" class="btn" data-clear-filters>Сбросить фильтры</button>':ic('switch','empty-icon')+'<h3>Свичей пока нет</h3>'+(ROLE==='admin'?'<p>Добавьте первое устройство вручную или импортируйте конфигурацию.</p><a class="btn primary" href="#addbox" data-open-add>Добавить свич</a>':'<p>Устройства ещё не добавлены администратором.</p>');
 $('visible-count').textContent='Показано '+rows.length+' из '+DATA.length;
 $('reset-filters').hidden=S.filter==='all'&&!S.q;
 document.querySelectorAll('th.s').forEach(function(th){var active=th.getAttribute('data-k')===S.sort;th.querySelector('.arr').textContent=active?(S.dir>0?'▲':'▼'):'';th.setAttribute('aria-sort',active?(S.dir>0?'ascending':'descending'):'none');});
@@ -162,7 +164,7 @@ S.filter=(S.filter===f)?'all':f;render();});});
 $('q').addEventListener('input',function(){S.q=this.value.trim();render();});
 $('reset-filters').onclick=clearFilters;
 $('empty').addEventListener('click',function(e){if(e.target.closest('[data-clear-filters]'))clearFilters();});
-document.addEventListener('click',function(e){var a=e.target.closest('[data-open-add]');if(a){$('addbox').open=true;$('addbox').querySelector('textarea').focus();}});
+document.addEventListener('click',function(e){var a=e.target.closest('[data-open-add]');if(a&&$('addbox')){$('addbox').open=true;$('addbox').querySelector('textarea').focus();}});
 $('tb').addEventListener('click',function(e){
 var x=e.target.closest('[data-expand]');if(x){var id=x.getAttribute('data-expand');setExpanded(id,!expanded.has(id));return;}
 var row=e.target.closest('tr.device-row');if(row&&!e.target.closest('a,button,input,select,textarea,label')){var rid=row.getAttribute('data-row-id');setExpanded(rid,!expanded.has(rid));return;}
@@ -172,7 +174,7 @@ else post(u('toggle',id)).then(load);});
 $('refresh').onclick=load;
 $('auto').checked=auto;
 $('auto').onchange=function(){auto=this.checked;try{localStorage.setItem('sm_auto',auto?'1':'0');}catch(e){}if(auto)load();};
-$('checknow').onclick=function(){var b=this;b.disabled=true;b.setAttribute('aria-busy','true');b.innerHTML=ic('refresh','spin')+' Проверяю…';
+if($('checknow'))$('checknow').onclick=function(){var b=this;b.disabled=true;b.setAttribute('aria-busy','true');b.innerHTML=ic('refresh','spin')+' Проверяю…';
 fetch(U.check,{method:'POST',credentials:'same-origin'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();})
 .then(function(d){DATA=d.switches;render();stamp();live('live',d.busy?'Опрос уже выполняется':'Опрос выполнен');}).catch(function(){$('upd').textContent='Ошибка проверки';$('upd').classList.add('error');live('down','Ошибка опроса');})
 .then(function(){b.disabled=false;b.setAttribute('aria-busy','false');b.innerHTML=ic('zap')+' Проверить сейчас';});};

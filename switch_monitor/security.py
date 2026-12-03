@@ -1,16 +1,17 @@
-"""Basic-аутентификация и защита веб-запросов от CSRF."""
-from flask import Response
-from flask import request
+"""Серверные сессии, совместимый Basic Auth, RBAC и CSRF-guard."""
 from functools import wraps
 from urllib.parse import urlparse
-import hmac
-from .config import TRUSTED_HOSTS, WEB_PASS, WEB_USER
+
+from flask import Response, g, jsonify, redirect, request, url_for
+
+from .config import TRUSTED_HOSTS
 from .extensions import app
+from .users import ROLE_LABELS, ROLE_LEVELS, SESSION_COOKIE, authenticate, session_user
+
 
 @app.before_request
 def csrf_guard():
-    """Авторизация Basic браузер подставляет сам, поэтому чужая страница могла бы слать POST от вашего имени.
-    Браузеры всегда добавляют Origin/Referer к таким запросам — сверяем их с адресом, по которому открыта программа."""
+    """Для cookie-сессий и Basic Auth проверяем браузерный источник изменяющего запроса."""
     if request.method in ("GET", "HEAD", "OPTIONS"):
         return None
     src = request.headers.get("Origin") or request.headers.get("Referer")
@@ -26,15 +27,101 @@ def csrf_guard():
     return None
 
 
+@app.after_request
+def security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    if request.endpoint in ("login", "account", "users_page", "audit_page"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.context_processor
+def auth_context():
+    user = getattr(g, "current_user", None)
+    role = user["role"] if user else ""
+    return {
+        "current_user": user,
+        "current_role_label": ROLE_LABELS.get(role, role),
+        "can_operator": ROLE_LEVELS.get(role, 0) >= ROLE_LEVELS["operator"],
+        "can_admin": ROLE_LEVELS.get(role, 0) >= ROLE_LEVELS["admin"],
+    }
+
+
+def safe_next_url(value):
+    if not value:
+        return ""
+    parsed = urlparse(value)
+    if parsed.scheme or parsed.netloc or not value.startswith("/") or value.startswith("//"):
+        return ""
+    return value
+
+
+def _unauthorized():
+    if request.path.startswith("/api/"):
+        response = jsonify(ok=False, err="Нужна авторизация")
+        response.status_code = 401
+        response.headers["WWW-Authenticate"] = 'Basic realm="Switch Monitor", charset="UTF-8"'
+        return response
+    if request.method in ("GET", "HEAD"):
+        return redirect(url_for("login", next=safe_next_url(request.full_path.rstrip("?"))))
+    response = Response("Нужна авторизация", 401)
+    response.headers["WWW-Authenticate"] = 'Basic realm="Switch Monitor", charset="UTF-8"'
+    return response
+
+
+def _forbidden():
+    if request.path.startswith("/api/"):
+        return jsonify(ok=False, err="Недостаточно прав для этого действия"), 403
+    return Response("Недостаточно прав для этого действия", 403)
+
+
+def _authenticate_request():
+    if getattr(g, "current_user", None):
+        return None
+    token = request.cookies.get(SESSION_COOKIE, "")
+    user = session_user(token)
+    if user:
+        g.current_user = user
+        g.auth_method = "session"
+        return None
+    # Старые скрипты продолжают работать, но проверяются против таблицы пользователей.
+    cred = request.authorization
+    if cred and cred.type == "basic":
+        user = authenticate(cred.username or "", cred.password or "")
+        if user:
+            g.current_user = user
+            g.auth_method = "basic"
+            return None
+    return _unauthorized()
+
+
 def auth(f):
     @wraps(f)
-    def wrapper(*a, **kw):
-        cred = request.authorization
-        if not cred or not (
-            hmac.compare_digest((cred.username or "").encode(), WEB_USER.encode())
-            and hmac.compare_digest((cred.password or "").encode(), WEB_PASS.encode())
-        ):
-            return Response("Нужна авторизация", 401,
-                            {"WWW-Authenticate": 'Basic realm="Switch Monitor"'})
-        return f(*a, **kw)
+    def wrapper(*args, **kwargs):
+        denied = _authenticate_request()
+        return denied if denied is not None else f(*args, **kwargs)
     return wrapper
+
+
+def role(required, write_only=False):
+    """Иерархия admin > operator > viewer; write_only оставляет GET доступным всем ролям."""
+    def decorator(f):
+        @wraps(f)
+        def wrapper(*args, **kwargs):
+            denied = _authenticate_request()
+            if denied is not None:
+                return denied
+            if write_only and request.method in ("GET", "HEAD", "OPTIONS"):
+                return f(*args, **kwargs)
+            actual = ROLE_LEVELS.get(g.current_user["role"], 0)
+            if actual < ROLE_LEVELS[required]:
+                return _forbidden()
+            return f(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+admin_required = role("admin")
+operator_required = role("operator")

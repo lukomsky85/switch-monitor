@@ -11,10 +11,10 @@ from ..backups import _backup_file, create_backup, list_backups, restore_backup
 from ..cluster import cluster_am_i_primary
 from ..config import BACKUP_CATEGORIES, BACKUP_INTERVAL_HOURS
 from ..extensions import app
-from ..security import auth
+from ..security import admin_required
 
 @app.route("/backups")
-@auth
+@admin_required
 def backups_page():
     labels = {"daily": "Авто", "weekly": "Еженедельная", "manual": "Ручная / служебная"}
     return render_template(
@@ -25,7 +25,7 @@ def backups_page():
 
 
 @app.route("/backups/create", methods=["POST"])
-@auth
+@admin_required
 def backup_create():
     try:
         backup = create_backup("manual", "manual")
@@ -36,7 +36,7 @@ def backup_create():
 
 
 @app.route("/backups/<category>/<name>/download")
-@auth
+@admin_required
 def backup_download(category, name):
     try:
         path = _backup_file(category, name)
@@ -47,7 +47,7 @@ def backup_download(category, name):
 
 
 @app.route("/backups/<category>/<name>/restore", methods=["POST"])
-@auth
+@admin_required
 def backup_restore(category, name):
     try:
         safety = restore_backup(category, name)
@@ -58,14 +58,14 @@ def backup_restore(category, name):
 
 
 @app.route("/api/backups")
-@auth
+@admin_required
 def api_backups():
     return jsonify(ok=True, backups=list_backups(), interval_hours=BACKUP_INTERVAL_HOURS,
                    retention=BACKUP_CATEGORIES, primary=cluster_am_i_primary())
 
 
 @app.route("/api/backups/create", methods=["POST"])
-@auth
+@admin_required
 def api_backup_create():
     try:
         return jsonify(ok=True, backup=create_backup("manual", "manual")), 201
@@ -74,7 +74,7 @@ def api_backup_create():
 
 
 @app.route("/api/backups/<category>/<name>/restore", methods=["POST"])
-@auth
+@admin_required
 def api_backup_restore(category, name):
     try:
         safety = restore_backup(category, name)

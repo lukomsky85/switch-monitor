@@ -1,0 +1,3 @@
+<div class="scroll"><table><thead><tr><th>Время</th><th>Пользователь</th><th>Действие</th><th>Объект</th><th>Детали</th><th>IP</th></tr></thead><tbody>
+{% for row in audit %}<tr><td>{{ row.ts }}</td><td>{{ row.username }}</td><td>{{ action_labels.get(row.action, row.action) }}</td><td>{{ row.target }}</td><td class="audit-details"><code>{{ row.details }}</code></td><td class="mono">{{ row.ip }}</td></tr>{% else %}<tr><td colspan="6" class="empty">Записей пока нет</td></tr>{% endfor %}
+</tbody></table></div>

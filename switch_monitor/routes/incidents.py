@@ -4,7 +4,7 @@ from ..extensions import app
 from ..incidents import (KIND_LABELS, STATUS_LABELS, acknowledge_incident,
                          incident_counts, list_incidents)
 from ..notifications import notify
-from ..security import auth
+from ..security import auth, operator_required
 
 
 def _filters():
@@ -22,8 +22,8 @@ def _filters():
 
 
 def _acknowledge(incident_id):
-    username = (request.authorization.username if request.authorization else "admin") or "admin"
-    item, changed = acknowledge_incident(incident_id, username)
+    from flask import g
+    item, changed = acknowledge_incident(incident_id, g.current_user["username"])
     if item and changed:
         notify(f"👤 Инцидент #{item['id']} принят в работу: {item['kind_label'].lower()} "
                f"на порту {item['port_label'] or item['port_descr']} "
@@ -50,7 +50,7 @@ def api_incidents():
 
 
 @app.route("/incidents/<int:incident_id>/ack", methods=["POST"])
-@auth
+@operator_required
 def incident_ack(incident_id):
     item, changed = _acknowledge(incident_id)
     if item is None:
@@ -65,7 +65,7 @@ def incident_ack(incident_id):
 
 
 @app.route("/api/incidents/<int:incident_id>/ack", methods=["POST"])
-@auth
+@operator_required
 def api_incident_ack(incident_id):
     item, changed = _acknowledge(incident_id)
     if item is None:

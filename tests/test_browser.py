@@ -8,6 +8,7 @@ from playwright.sync_api import sync_playwright
 
 from switch_monitor.analytics import record_port_link, record_port_sample
 from switch_monitor.config import TS_FMT
+from switch_monitor.users import create_user
 
 pytestmark = pytest.mark.browser
 
@@ -49,11 +50,13 @@ def analytics_switch(switch_factory):
 
 
 def _open_analytics(browser, live_server, sw, width):
-    context = browser.new_context(
-        http_credentials={"username": "tester", "password": "test-password"},
-        viewport={"width": width, "height": 1000},
-    )
+    context = browser.new_context(viewport={"width": width, "height": 1000})
     page = context.new_page()
+    page.goto(f"{live_server}/login")
+    page.get_by_label("Логин").fill("tester")
+    page.get_by_label("Пароль", exact=True).fill("test-password")
+    page.get_by_role("button", name="Войти").click()
+    page.wait_for_load_state("networkidle")
     page.goto(
         f"{live_server}/analytics?switch_id={sw['id']}&if_index=8&period=30d",
         wait_until="networkidle",
@@ -107,5 +110,42 @@ def test_desktop_analytics_uses_wide_chart_and_table_layout(
             "element => getComputedStyle(element).display") == "table-row"
         assert page.locator(".an-chart-grid").evaluate(
             "element => getComputedStyle(element).gridTemplateColumns.split(' ').length") == 2
+    finally:
+        context.close()
+
+
+def test_browser_login_logout_and_viewer_controls(browser, live_server):
+    create_user("browser-viewer", "browser-viewer-password", "viewer")
+    context = browser.new_context(viewport={"width": 390, "height": 900})
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        page.goto(f"{live_server}/", wait_until="networkidle")
+        assert page.url.endswith("/login?next=/")
+        page.get_by_label("Логин").fill("tester")
+        page.get_by_label("Пароль", exact=True).fill("test-password")
+        page.get_by_role("button", name="Войти").click()
+        page.wait_for_load_state("networkidle")
+        assert page.locator(".user-menu").count() == 1
+        cookies = context.cookies(live_server)
+        session = next(cookie for cookie in cookies if cookie["name"] == "sm_session")
+        assert session["httpOnly"] is True
+        assert session["sameSite"] == "Lax"
+
+        page.locator(".user-menu > summary").click()
+        page.get_by_role("button", name="Выйти").click()
+        page.wait_for_load_state("networkidle")
+        assert page.url.endswith("/login")
+
+        page.get_by_label("Логин").fill("browser-viewer")
+        page.get_by_label("Пароль", exact=True).fill("browser-viewer-password")
+        page.get_by_role("button", name="Войти").click()
+        page.wait_for_load_state("networkidle")
+        assert page.get_by_role("link", name="Настройки").count() == 0
+        assert page.locator("#checknow").count() == 0
+        assert page.locator("#addbox").count() == 0
+        assert page.evaluate("document.documentElement.scrollWidth") == 390
+        assert errors == []
     finally:
         context.close()

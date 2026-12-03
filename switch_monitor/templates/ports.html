@@ -3,7 +3,7 @@
 <p><a class="btn" href="{{ url_for('analytics', switch_id=sw.id, period='24h') }}">{{ icon('activity') }}Графики и аналитика</a></p>
 <p><small class="muted">Своя подпись сохраняется в Switch Monitor и не зависит от таблицы MAC. Она заменяет описание SNMP в интерфейсе и уведомлениях; пустое поле удаляет подпись. Сохраняются подписи и контролируемые порты общей кнопкой внизу.</small></p>
 {% if err %}<p class="dn">Не удалось получить список интерфейсов: {{ err }}</p>{% endif %}
-<form method="post">
+<form method="post"><fieldset {% if not can_operator %}disabled{% endif %} style="border:0;padding:0;margin:0;min-width:0">
 <p><button type="button" class="btn" onclick="sel(function(c){return true})">Отметить все</button>
 <button type="button" class="btn" onclick="sel(function(c){return c.dataset.up==='1'})">Только поднятые (up)</button>
 <button type="button" class="btn" onclick="sel(function(c){return false})">Снять все</button></p>
@@ -23,9 +23,10 @@
 <td class="cl" data-if="{{ idx }}"><span class="muted">…</span></td></tr>
 {% else %}<tr><td colspan="7" class="empty">Интерфейсы не получены</td></tr>{% endfor %}</tbody></table></div>
 <p><small>Отметьте порты (аплинки, важные устройства): при их падении или подъёме придёт уведомление в Telegram. Не больше 64. Подпись может быть задана даже при пустой MAC-таблице.</small></p>
-<button class="primary">Сохранить</button> <a class="btn" href="{{ url_for('index') }}">Отмена</a></form></div>
+{% if can_operator %}<button class="primary">Сохранить</button>{% endif %} <a class="btn" href="{{ url_for('index') }}">Назад</a></fieldset></form></div>
 <script>function sel(f){document.querySelectorAll('input[name=p]').forEach(function(c){c.checked=f(c);});}
 var MURL='{{ url_for("ports_macs", sid=sw.id) }}';
+var CAN_ADMIN={{ 'true' if can_admin else 'false' }};
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function cli(c){var n=c.comment||c.name;
 return '<div class="cli"><span class="mono">'+esc(c.mac)+'</span>'+(c.ip?' <b>'+esc(c.ip)+'</b>':'')+(n?' <span>'+esc(n)+'</span>':'')+(c.name&&c.comment?' <small class="muted">('+esc(c.name)+')</small>':'')+(c.vlan?' <small class="muted">VLAN '+c.vlan+'</small>':'')+'</div>';}
@@ -46,7 +47,7 @@ btn.disabled=true;info.textContent='читаю таблицу MAC со свич�
 fetch(MURL+(force?'?refresh=1':''),{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
 btn.disabled=false;
 if(!d.ok){info.innerHTML='<span class="dn">'+esc(d.err||'ошибка')+'</span>'+(d.hint?' <small class="muted">'+esc(d.hint)+'</small>':'')+' <a href="#" onclick="diag();return false">Диагностика</a>';
-if(d.mt_ports&&d.mt_ports.length){var u=MURL.replace('/macs','/uplink'),b='<div class="upl"><div class="muted">Выберите порт MikroTik, в который включён этот свич (клиентов на порту / примеры):</div>';
+if(d.mt_ports&&d.mt_ports.length&&CAN_ADMIN){var u=MURL.replace('/macs','/uplink'),b='<div class="upl"><div class="muted">Выберите порт MikroTik, в который включён этот свич (клиентов на порту / примеры):</div>';
 d.mt_ports.forEach(function(p){b+='<button type="button" class="btn" style="margin:4px 6px 0 0" data-p="'+esc(p.port)+'" title="'+esc(p.sample)+'" onclick="setUp(this.dataset.p)">'+esc(p.port)+' · '+p.count+(p.sample?' <small class="muted">'+esc(p.sample)+'</small>':'')+'</button>';});
 info.innerHTML+=b+'</div>';}
 document.querySelectorAll('td.cl').forEach(function(td){td.innerHTML='<span class="muted">—</span>';});return;}

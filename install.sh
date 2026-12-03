@@ -530,7 +530,8 @@ if [[ -n "${NEW_VRRP_PASS}" ]]; then
     echo " Пароль VRRP для standby:    ${NEW_VRRP_PASS}"
 fi
 if [[ "$MODE" == "slave" && -n "${NEW_PASS}" ]]; then
-    echo " ВАЖНО: задайте WEB_PASS таким же, как на primary, чтобы вход через VIP не менялся после failover."
+    echo " ВАЖНО: до первой реплики задайте начальные WEB_USER/WEB_PASS как на primary."
+    echo " После снимка SQLite пользователи, роли и сессии синхронизируются автоматически."
 fi
 
 echo

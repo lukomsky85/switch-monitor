@@ -13,7 +13,7 @@ from ..extensions import app
 from ..network import norm_mac
 from ..oui import oui_lookup
 from ..presentation import ICONS
-from ..security import auth
+from ..security import admin_required, auth
 
 @app.route("/clients")
 @auth
@@ -34,7 +34,7 @@ def clients_page():
 
 
 @app.route("/clients/add", methods=["POST"])
-@auth
+@admin_required
 def clients_add():
     mac = norm_mac(request.form.get("mac", ""))
     if not mac:
@@ -51,7 +51,7 @@ def clients_add():
 
 
 @app.route("/clients/edit/<path:mac>", methods=["POST"])
-@auth
+@admin_required
 def clients_edit(mac):
     mac = norm_mac(mac)
     if not mac:
@@ -67,7 +67,7 @@ def clients_edit(mac):
 
 
 @app.route("/clients/delete/<path:mac>", methods=["POST"])
-@auth
+@admin_required
 def clients_delete(mac):
     mac = norm_mac(mac)
     if not mac:
@@ -79,7 +79,7 @@ def clients_delete(mac):
 
 
 @app.route("/clients/import", methods=["POST"])
-@auth
+@admin_required
 def clients_import():
     """Импорт MAC-таблицы из CSV. Формат: MAC,IP,Имя,Комментарий (заголовок пропускается).
     Разделитель — запятая или точка с запятой. MAC в любом формате."""

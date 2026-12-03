@@ -13,11 +13,11 @@ from ..config import DB_PATH, MAX_IF_INDEX, MAX_WATCH_PORTS, PORT_LABEL_MAX, TS_
 from ..db import get_settings, now, q
 from ..extensions import app
 from ..network import OID_IFPHYS, _ip_key, behind_switch, diag_verdict, get_fdb, mt_ports_summary, record_behind, snmp_diag, switch_macs, switch_macs_guess, update_clients
-from ..security import auth
+from ..security import admin_required, auth, role
 from ..snmp import snmp_walk_ifaces
 
 @app.route("/ports/<int:sid>", methods=["GET", "POST"])
-@auth
+@role("operator", write_only=True)
 def ports(sid):
     sw = q("SELECT * FROM switches WHERE id=?", (sid,), one=True)
     if not sw or sw["check_type"] != "snmp":
@@ -84,7 +84,7 @@ def ports(sid):
 
 
 @app.route("/ports/<int:sid>/uplink", methods=["POST"])
-@auth
+@admin_required
 def ports_uplink(sid):
     """Быстрый выбор порта MikroTik, в который включён свич (кнопки на странице «Порты»)."""
     up = re.sub(r"[^\w.\-/ ]", "", request.form.get("mt_uplink", "")).strip()[:40] or None

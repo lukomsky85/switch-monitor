@@ -16,7 +16,7 @@ from ..config import CLUSTER_ENABLED, CLUSTER_ENABLE_HELPER, CLUSTER_ENABLE_PATH
 from ..db import now
 from ..extensions import app
 from ..notifications import notify
-from ..security import auth
+from ..security import admin_required
 from ..updates import _trigger_restart, git_apply_update
 
 def cluster_enable_available():
@@ -100,13 +100,13 @@ def _cluster_enable_params(data):
 
 
 @app.route("/api/cluster/enable/status")
-@auth
+@admin_required
 def api_cluster_enable_status():
     return jsonify(ok=True, **cluster_enable_status())
 
 
 @app.route("/api/cluster/enable", methods=["POST"])
-@auth
+@admin_required
 def api_cluster_enable():
     if CLUSTER_ENABLED:
         return jsonify(ok=False, err="кластер уже включён"), 409
@@ -237,7 +237,7 @@ def api_cluster_snapshot():
 
 
 @app.route("/api/cluster")
-@auth
+@admin_required
 def api_cluster():
     """VRRP-роль, состояние соседей и последней HTTP-репликации."""
     nodes = cluster_status()
@@ -258,7 +258,7 @@ def api_cluster():
 
 
 @app.route("/api/cluster/switchover", methods=["POST"])
-@auth
+@admin_required
 def api_cluster_switchover():
     """Проверяет standby, принудительно реплицирует БД и только затем освобождает VIP."""
     if not CLUSTER_ENABLED:

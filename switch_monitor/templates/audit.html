@@ -1,0 +1,5 @@
+{% extends "base.html" %}{% block body %}
+<div class="settings-head"><div><h2>Аудит действий</h2><p>Входы, изменения конфигурации, ACK, резервное копирование, обновления и администрирование.</p></div><a class="btn" href="{{ url_for('users_page') }}">Пользователи</a></div>
+<section class="card"><form method="get" class="toolbar"><div><label style="margin-top:0" for="audit-user">Пользователь</label><input id="audit-user" name="username" value="{{ selected_username }}" placeholder="Все"></div><div><label style="margin-top:0" for="audit-limit">Количество записей</label><select id="audit-limit" name="limit"><option value="100">100</option><option value="250" selected>250</option><option value="500">500</option><option value="1000">1000</option></select></div><button class="primary" type="submit">Применить</button></form><small>Формы и параметры запросов не записываются в журнал. Пароли, SNMP community, токены и ключи автоматически маскируются. Хранение — до 180 дней.</small></section>
+<section class="card tablecard">{% include "_audit_table.html" %}</section>
+{% endblock %}

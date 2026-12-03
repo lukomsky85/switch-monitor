@@ -84,6 +84,17 @@ GET /api/analytics/port?switch_id=<id>&if_index=<ifIndex>&period=24h|7d|30d
 GET /api/analytics/rankings?period=24h|7d|30d
 ```
 
+### Пользователи, роли, сессии и аудит
+
+- Веб-интерфейс использует форму входа `/login` и серверные cookie-сессии вместо обязательного постоянного Basic Auth. Для существующих API-скриптов Basic Auth сохранён, но логин и пароль проверяются уже по таблице пользователей.
+- При первой миграции, если таблица пользователей пуста, `WEB_USER` и `WEB_PASS` создают начального администратора. Пароль сразу преобразуется в **PBKDF2-HMAC-SHA256 с 600 000 итераций и случайной солью**. Повторный запуск не заменяет пользователей и их пароли значениями окружения.
+- Роль **администратор** открывает устройства, порты, настройки, пользователей, резервные копии, обновления и кластер. **Оператор** просматривает данные, принимает инциденты в работу, запускает ручной опрос и сохраняет подписи/выбор портов. **Наблюдатель** имеет только read-only доступ. Права проверяются сервером на каждом маршруте, а не только скрытием кнопок.
+- Session cookie `sm_session` имеет `HttpOnly` и `SameSite=Lax`; при HTTPS добавляется `Secure`. В SQLite хранится только SHA-256 токена. Сессия истекает после 12 часов бездействия и имеет абсолютный предел 7 дней. В разделе **«Учётная запись»** можно сменить пароль и завершить остальные сессии.
+- Не более 5 неудачных входов для пары логин/IP за 15 минут; ограничение можно изменить через `LOGIN_MAX_ATTEMPTS` и `LOGIN_WINDOW_MINUTES`.
+- Раздел **«Пользователи и аудит»** позволяет создавать и отключать учётные записи, назначать роли и завершать сессии. Нельзя отключить последнего администратора или снять права со своей текущей учётной записи. Отключение вместо удаления сохраняет историю действий.
+- В аудит попадают входы и неудачные попытки, выход, CRUD устройств и клиентов, порты, настройки, ACK, backup/restore, update/rollback, пользователи, сессии и кластер. Данные форм и query string не журналируются; поля паролей, community, токенов и ключей рекурсивно маскируются. Записи хранятся до 180 дней.
+- Таблицы `users`, `sessions`, `login_attempts` и `audit_log` входят в обычные резервные копии и HA-снимки SQLite. Внутренние `/api/cluster/*` продолжают использовать отдельную Bearer-авторизацию и не принимают веб-сессии.
+
 ### Telegram и журнал событий
 
 - Уведомления о падении и восстановлении устройств и портов.
@@ -170,11 +181,11 @@ gunicorn --config gunicorn.conf.py app:app
 
 Откройте `http://127.0.0.1:8080`. Для локального теста также возможен запуск `python app.py`, но для постоянной работы рекомендуется Gunicorn.
 
-> **Важно:** не используйте пароль по умолчанию `admin/admin` в рабочей сети. Задайте `WEB_PASS` и `SECRET_KEY` до запуска.
+> **Важно:** не используйте пароль по умолчанию `admin/admin` в рабочей сети. Задайте `WEB_PASS` и `SECRET_KEY` до первого запуска. После миграции пароль начального администратора меняется в разделе **«Учётная запись»**, а не повторной записью `WEB_PASS`: переменные окружения применяются только при пустой таблице пользователей.
 
 ## Автоматические тесты и CI
 
-Тестовый набор использует временную SQLite-базу для каждой проверки и не изменяет рабочий `monitor.db`. Внешние SNMP- и Telegram-запросы не выполняются. Покрыты миграции и идемпотентный backfill, SNMP-дельты и сбросы счётчиков, подтверждение errors/discards, жизненный цикл инцидентов, API, CSRF, standby read-only, межузловая авторизация и SHA-256/целостность HA-снимков. Отдельные Chromium-проверки открывают настоящую страницу аналитики на мобильной и desktop-ширине, проверяют оси, отсутствие переполнения, tooltip и автообновление.
+Тестовый набор использует временную SQLite-базу для каждой проверки и не изменяет рабочий `monitor.db`. Внешние SNMP- и Telegram-запросы не выполняются. Покрыты миграции и идемпотентный backfill, SNMP-дельты и сбросы счётчиков, подтверждение errors/discards, жизненный цикл инцидентов, API, CSRF, standby read-only, межузловая авторизация и SHA-256/целостность HA-снимков. Отдельная security-группа проверяет матрицу ролей, Basic Auth по БД, cookie-флаги, idle/absolute expiry, завершение сессий, rate limit, защиту последнего администратора и маскирование секретов. Chromium-проверки открывают настоящие страницы входа и аналитики на мобильной и desktop-ширине, проверяют вход/выход, права наблюдателя, оси, отсутствие переполнения, tooltip и автообновление.
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
@@ -213,7 +224,9 @@ switch-monitor/
     ├── bootstrap.py            # подключение guards, Jinja и маршрутов
     ├── state.py                # разделяемые примитивы состояния
     ├── db.py                   # SQLite, миграции схемы и настройки
-    ├── security.py             # Basic auth и CSRF
+    ├── security.py             # сессии, RBAC, Basic Auth и CSRF
+    ├── users.py                # PBKDF2, пользователи и серверные сессии
+    ├── audit.py                # аудит действий и маскирование секретов
     ├── cluster.py              # HA, репликация и standby read-only
     ├── backups.py              # создание и восстановление резервных копий
     ├── updates.py              # Git-предпросмотр, обновление и откат
@@ -294,7 +307,7 @@ sudo bash install.sh slave IP_PRIMARY 8080
 
 - TCP-порт приложения, по умолчанию `8080`;
 - VRRP — **IP protocol 112**, а не UDP/112;
-- одинаковые учётные данные веб-интерфейса на обоих узлах, чтобы вход через VIP не менялся после failover.
+- пользователи, роли и серверные сессии переносятся SQLite-репликацией; при самой первой настройке пустого standby начальные `WEB_USER`/`WEB_PASS` должны совпадать с primary до получения первого снимка.
 
 При подключении standby к primary, настроенному кнопкой, параметры `CLUSTER_SECRET` и `VRRP_PASS` доступны администратору в `/etc/switch-monitor.env` на primary. Передавайте их только по защищённому каналу и не публикуйте в issues, скриншотах или журнале.
 
@@ -315,9 +328,13 @@ sudo bash install.sh slave IP_PRIMARY 8080
 | Переменная | По умолчанию | Назначение |
 |---|---:|---|
 | `PORT` | `8080` | TCP-порт веб-интерфейса |
-| `WEB_USER` | `admin` | Пользователь Basic Auth |
-| `WEB_PASS` | `admin` | Пароль; обязательно заменить |
-| `SECRET_KEY` | случайный при каждом запуске | Ключ Flask; для production задать постоянный |
+| `WEB_USER` | `admin` | Логин начального администратора при пустой таблице пользователей |
+| `WEB_PASS` | `admin` | Его начальный пароль; обязательно заменить, в БД хранится только PBKDF2-хэш |
+| `SECRET_KEY` | случайный при каждом запуске | Ключ Flask для flash-cookie; для production задать постоянный |
+| `SESSION_IDLE_HOURS` | `12` | Бездействие до истечения серверной сессии |
+| `SESSION_DAYS` | `7` | Абсолютный срок серверной сессии |
+| `LOGIN_MAX_ATTEMPTS` | `5` | Неудачных входов до временной блокировки |
+| `LOGIN_WINDOW_MINUTES` | `15` | Окно подсчёта неудачных входов |
 | `DB_PATH` | `monitor.db` рядом с приложением | Путь к локальной SQLite-базе |
 | `BACKUP_DIR` | `backups` рядом с БД | Каталог резервных копий |
 | `BACKUP_INTERVAL_HOURS` | `24` | Интервал автоматического копирования |
@@ -349,11 +366,11 @@ sudo bash install.sh slave IP_PRIMARY 8080
 
 ## Безопасная эксплуатация
 
-- Задайте сильный `WEB_PASS` и постоянный случайный `SECRET_KEY`.
-- Не выставляйте панель напрямую в интернет без HTTPS и дополнительной сетевой защиты.
+- До первого запуска задайте сильный `WEB_PASS` и постоянный случайный `SECRET_KEY`; затем выдайте каждому сотруднику отдельную учётную запись с минимально необходимой ролью.
+- Не выставляйте панель напрямую в интернет без HTTPS и дополнительной сетевой защиты. HTTPS включает флаг `Secure` у session cookie.
 - При reverse-proxy настройте HTTPS и корректно укажите `TRUSTED_HOSTS`.
 - Ограничьте доступ к SNMP и MikroTik API по сети и используйте отдельные учётные записи с минимально необходимыми правами.
-- Храните резервные копии вне сервера: они содержат конфигурацию мониторинга.
+- Храните резервные копии вне сервера с ограниченным доступом: они содержат конфигурацию мониторинга, PBKDF2-хэши пользователей и историю аудита.
 - Не перемещайте `cluster_enable.py` в каталог, доступный веб-пользователю на запись, и не запускайте его через общие права `sudo`; штатный установщик использует root-owned helper и отдельный systemd path.
 - Текущая версия поддерживает SNMP v1/v2c; SNMPv3 пока не реализован.
 
@@ -362,6 +379,8 @@ sudo bash install.sh slave IP_PRIMARY 8080
 **Switch Monitor** is a lightweight, self-hosted network switch and device monitoring dashboard built with Python, Flask and SQLite. It provides ICMP, TCP and SNMP v1/v2c checks, watched switch ports, traffic and error counters, MAC-address history, MikroTik integration, Telegram alerts and bot commands, uptime history, configuration export, compressed backups and safe restore.
 
 The dashboard includes a 24-hour outage filter that keeps recovered devices in the results and shows the latest outage timestamp in the device details.
+
+Authentication supports individual administrator, operator and viewer accounts, server-side expiring sessions, PBKDF2-HMAC-SHA256 password hashes, login rate limiting and role checks on every protected mutation. The first `WEB_USER`/`WEB_PASS` pair bootstraps an administrator only when no users exist. Administrators can disable accounts, revoke sessions and inspect a secret-redacted audit trail. Existing API clients may still use Basic Auth against the user database, while cluster endpoints retain separate Bearer authentication. Users, sessions and audit records are included in SQLite backups and HA replicas.
 
 The responsive device directory includes filters, separator-insensitive MAC search, numeric IPv4 sorting, vendor and MikroTik metadata, safe editing, CSV import and compact mobile cards. Search results keep their padding aligned on desktop while wide tables scroll locally on smaller screens.
 
@@ -381,7 +400,7 @@ A single node can become the cluster primary from **Settings → Cluster**. The 
 
 **Project structure:** `app.py` remains the compatible entry point, while the `switch_monitor` package separates configuration, SQLite, authentication, HA, backups, Git updates, SNMP, network integrations, monitoring, notifications, reports and runtime startup. Web handlers live in `switch_monitor/routes/`, and Jinja templates live in `switch_monitor/templates/`. Routes share one Flask object without Blueprint prefixes, preserving existing URLs and endpoint names. Copy or install the whole repository, including the package and both subdirectories; `app.py` alone is no longer sufficient.
 
-**Tests and CI:** install `requirements-dev.txt` and run `python -m pytest -q`, or select `-m 'not browser'` / `-m browser`. Each test uses a temporary SQLite database. The suite covers migrations, SNMP deltas, incidents, authenticated APIs, HA snapshot integrity and real Chromium layouts. GitHub Actions runs both groups on every push and pull request.
+**Tests and CI:** install `requirements-dev.txt` and run `python -m pytest -q`, or select `-m 'not browser'` / `-m browser`. Each test uses a temporary SQLite database. The suite covers migrations, SNMP deltas, incidents, authenticated APIs, HA snapshot integrity, RBAC, session expiry, login throttling, secret redaction and real Chromium login/logout and responsive layouts. GitHub Actions runs both groups on every push and pull request.
 
 **Quick start:**
 
