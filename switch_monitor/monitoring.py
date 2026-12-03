@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 from . import cluster as cluster_service
+from .analytics import record_port_link, record_port_sample
 from .backups import _format_bytes, create_backup
 from .cluster import cluster_am_i_primary
 from .config import CLUSTER_ENABLED, DB_MAINTENANCE_INTERVAL, DB_PATH, EVENTS_KEEP_DAYS, FLAP_N, HIST_KEEP_DAYS, IS_WIN, MAX_WATCH_PORTS, MONITOR_STALE_AFTER, TS_FMT
@@ -130,6 +131,7 @@ def check_snmp(sw):
 
 def apply_snmp_extra(sw, extra, threshold):
     label = f"{sw['name']} ({sw['ip']})"
+    ts = now()
     if extra.get("name"):
         q("UPDATE switches SET name=? WHERE id=? AND name=ip", (extra["name"], sw["id"]))
     up, last = extra.get("uptime"), sw["last_uptime"]
@@ -165,6 +167,8 @@ def apply_snmp_extra(sw, extra, threshold):
                 notify(msg)
         e["descr"] = descr
         state[str(idx)] = e
+        counter = extra.get("counters", {}).get(idx, {})
+        record_port_link(sw["id"], int(idx), descr, e["state"], counter.get("speed", 0), ts)
     q("UPDATE switches SET last_uptime=?, port_state=? WHERE id=?",
       (up if up is not None else last, json.dumps(state), sw["id"]))
     # Счётчики трафика/ошибок
@@ -408,6 +412,7 @@ def apply_port_counters(sw, counters, threshold):
         speed = cur["speed"] or prev["speed_bps"] or 0
         in_bps = d_in * 8 / dt
         out_bps = d_out * 8 / dt
+        record_port_sample(sid, ifx, ts, in_bps, out_bps, errors, discards, speed)
         load_pct = max(in_bps, out_bps) * 100 / speed if speed > 0 else None
         alert_text = None
         if report_errors or report_discards:
@@ -673,6 +678,11 @@ def monitor_health():
 def prune_events():
     cutoff = (datetime.now() - timedelta(days=EVENTS_KEEP_DAYS)).strftime(TS_FMT)
     q("DELETE FROM events WHERE ts<?", (cutoff,))
+    q("DELETE FROM port_counters WHERE ts<?", ((datetime.now() - timedelta(days=2)).strftime(TS_FMT),))
+    cutoff30 = (datetime.now() - timedelta(days=30)).strftime(TS_FMT)
+    q("DELETE FROM port_hourly WHERE hour<?", (cutoff30,))
+    q("DELETE FROM port_link_history WHERE ts<?", (cutoff30,))
+    q("DELETE FROM uptime_log WHERE ts<?", ((datetime.now() - timedelta(days=35)).strftime(TS_FMT),))
     q("DELETE FROM port_clients WHERE last_seen<?", ((datetime.now() - timedelta(days=HIST_KEEP_DAYS)).strftime(TS_FMT),))
     q("DELETE FROM port_clients WHERE switch_id NOT IN (SELECT id FROM switches)")
     q("DELETE FROM clients WHERE updated<?", ((datetime.now() - timedelta(days=90)).strftime(TS_FMT),))

@@ -65,6 +65,26 @@ def init_db():
         PRIMARY KEY(switch_id, if_index, ts)
     );
     CREATE INDEX IF NOT EXISTS port_counters_sw ON port_counters(switch_id, if_index, ts);
+    CREATE TABLE IF NOT EXISTS port_hourly(
+        switch_id INTEGER NOT NULL, if_index INTEGER NOT NULL, hour TEXT NOT NULL,
+        samples INTEGER NOT NULL DEFAULT 0,
+        in_bps_sum REAL NOT NULL DEFAULT 0, out_bps_sum REAL NOT NULL DEFAULT 0,
+        in_bps_max REAL NOT NULL DEFAULT 0, out_bps_max REAL NOT NULL DEFAULT 0,
+        errors INTEGER NOT NULL DEFAULT 0, discards INTEGER NOT NULL DEFAULT 0,
+        speed_bps INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(switch_id, if_index, hour)
+    );
+    CREATE INDEX IF NOT EXISTS port_hourly_time ON port_hourly(hour, switch_id, if_index);
+    CREATE TABLE IF NOT EXISTS port_link_history(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        switch_id INTEGER NOT NULL, if_index INTEGER NOT NULL, ts TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('up', 'down')),
+        speed_bps INTEGER NOT NULL DEFAULT 0,
+        event TEXT NOT NULL CHECK(event IN ('initial', 'link', 'speed')),
+        descr TEXT
+    );
+    CREATE INDEX IF NOT EXISTS port_link_history_port ON port_link_history(switch_id, if_index, ts);
+    CREATE INDEX IF NOT EXISTS port_link_history_time ON port_link_history(ts);
     CREATE TABLE IF NOT EXISTS port_counter_state(
         switch_id INTEGER NOT NULL, if_index INTEGER NOT NULL,
         error_streak INTEGER NOT NULL DEFAULT 0,
@@ -128,6 +148,41 @@ def init_db():
     for col in ("error_notified", "discard_notified", "combined_notified"):
         if col not in scols:
             c.execute(f"ALTER TABLE port_counter_state ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+    # Переводим уже накопленные сырые счётчики в часовые агрегаты. INSERT OR IGNORE
+    # делает миграцию повторяемой и не дублирует данные при следующих запусках.
+    cutoff30 = (datetime.now() - timedelta(days=30)).strftime(TS_FMT)
+    c.execute("""
+        WITH raw AS (
+            SELECT switch_id, if_index, ts, in_octets, out_octets, in_errors, out_errors,
+                   in_discards, out_discards, speed_bps,
+                   LAG(ts) OVER w prev_ts,
+                   LAG(in_octets) OVER w prev_in_octets,
+                   LAG(out_octets) OVER w prev_out_octets,
+                   LAG(in_errors) OVER w prev_in_errors,
+                   LAG(out_errors) OVER w prev_out_errors,
+                   LAG(in_discards) OVER w prev_in_discards,
+                   LAG(out_discards) OVER w prev_out_discards
+            FROM port_counters
+            WHERE ts >= ?
+            WINDOW w AS (PARTITION BY switch_id, if_index ORDER BY ts)
+        ), deltas AS (
+            SELECT *, (julianday(ts) - julianday(prev_ts)) * 86400.0 dt FROM raw
+            WHERE prev_ts IS NOT NULL
+        )
+        INSERT OR IGNORE INTO port_hourly(
+            switch_id, if_index, hour, samples, in_bps_sum, out_bps_sum,
+            in_bps_max, out_bps_max, errors, discards, speed_bps)
+        SELECT switch_id, if_index, strftime('%Y-%m-%d %H:00:00', ts), COUNT(*),
+               SUM(MAX(0, in_octets - prev_in_octets) * 8.0 / dt),
+               SUM(MAX(0, out_octets - prev_out_octets) * 8.0 / dt),
+               MAX(MAX(0, in_octets - prev_in_octets) * 8.0 / dt),
+               MAX(MAX(0, out_octets - prev_out_octets) * 8.0 / dt),
+               SUM(MAX(0, in_errors - prev_in_errors) + MAX(0, out_errors - prev_out_errors)),
+               SUM(MAX(0, in_discards - prev_in_discards) + MAX(0, out_discards - prev_out_discards)),
+               MAX(speed_bps)
+        FROM deltas WHERE dt > 0
+        GROUP BY switch_id, if_index, strftime('%Y-%m-%d %H:00:00', ts)
+    """, (cutoff30,))
     c.execute("UPDATE clients SET name='' WHERE name LIKE '%' || char(65533) || '%'")
     c.execute("UPDATE clients SET comment='' WHERE comment LIKE '%' || char(65533) || '%'")
     ccols = {r[1] for r in c.execute("PRAGMA table_info(clients)")}
@@ -137,9 +192,11 @@ def init_db():
     # Чистим mac_moves старше 7 дней — для детекции петель хватит недели
     c.execute("DELETE FROM mac_moves WHERE ts < ?",
               ((datetime.now() - timedelta(days=7)).strftime(TS_FMT),))
-    # Чистим счётчики старше 30 дней — для графиков достаточно
+    # Детальные замеры нужны для 24 часов; длинную историю хранят компактные часовые строки.
     c.execute("DELETE FROM port_counters WHERE ts < ?",
-              ((datetime.now() - timedelta(days=30)).strftime(TS_FMT),))
+              ((datetime.now() - timedelta(days=2)).strftime(TS_FMT),))
+    c.execute("DELETE FROM port_hourly WHERE hour < ?", (cutoff30,))
+    c.execute("DELETE FROM port_link_history WHERE ts < ?", (cutoff30,))
     # Чистим uptime_log старше 35 дней (за пределами 30-дневного графика)
     c.execute("DELETE FROM uptime_log WHERE ts < ?",
               ((datetime.now() - timedelta(days=35)).strftime(TS_FMT),))

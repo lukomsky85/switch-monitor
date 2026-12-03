@@ -66,6 +66,23 @@
 - Дополнительные беспроводные метрики для поддерживаемых устройств Ubiquiti airMAX.
 - Приём SNMP traps для более быстрой реакции на события.
 
+### Графики портов и рейтинг проблемных мест
+
+- Раздел **«Аналитика»** показывает историю контролируемого порта за **24 часа, 7 и 30 дней**: среднюю и пиковую загрузку inbound/outbound, errors и discards раздельно, скорость интерфейса и подтверждённые изменения link/speed.
+- За 24 часа используются детальные SNMP-замеры, а для 7/30 дней — компактные часовые агрегаты. При группировке сохраняются суммарные errors/discards и пиковая нагрузка, поэтому разовый всплеск не маскируется под постоянную перегрузку, а пики не теряются при уменьшении числа точек.
+- Графики не требуют внешних JavaScript-библиотек, поддерживают подсказки, навигацию стрелками клавиатуры, табличное представление точек и адаптивную разметку для смартфона.
+- **Топ портов по потерям** сортирует интерфейсы по сумме errors + discards, сохраняет обе метрики раздельно и показывает среднюю/пиковую загрузку и число link-изменений. Нажатие на строку открывает график соответствующего порта.
+- **Топ устройств по времени недоступности** рассчитывает длительность состояния down по `uptime_log`, включая сбой, начавшийся до выбранного периода. Длинные пропуски наблюдения ограничены двумя интервалами записи uptime: остановка самого Switch Monitor не засчитывается как многочасовой простой всей сети.
+- Отрицательные дельты после сброса или переполнения SNMP-счётчиков трактуются как нулевые и не создают ложных всплесков. При удалении свича его сырые замеры, часовые агрегаты и история link/speed также удаляются; закрытая история инцидентов сохраняется.
+- Детальные `port_counters` хранятся двое суток, `port_hourly` и `port_link_history` — 30 дней, `uptime_log` — 35 дней. При первом запуске после обновления существующие сырые счётчики автоматически переводятся в часовые агрегаты; повторная миграция не дублирует данные. Все новые таблицы входят в обычные резервные копии и HA-снимки SQLite.
+
+Для интеграции графиков и рейтингов доступны аутентифицированные read-only endpoints:
+
+```text
+GET /api/analytics/port?switch_id=<id>&if_index=<ifIndex>&period=24h|7d|30d
+GET /api/analytics/rankings?period=24h|7d|30d
+```
+
 ### Telegram и журнал событий
 
 - Уведомления о падении и восстановлении устройств и портов.
@@ -179,6 +196,7 @@ switch-monitor/
     ├── network.py              # FDB, клиенты, traps, MikroTik и Ubiquiti
     ├── monitoring.py           # опрос устройств, порты и обслуживание БД
     ├── incidents.py            # жизненный цикл и история портовых инцидентов
+    ├── analytics.py            # графики портов, часовые агрегаты и рейтинги
     ├── topology.py             # зависимости, maintenance и uptime
     ├── notifications.py        # очередь и доставка Telegram-уведомлений
     ├── reports.py              # Telegram-бот, отчёты и обнаружение петель
@@ -327,6 +345,8 @@ Administrators can assign persistent per-ifIndex port labels even when the switc
 Port-counter alerts distinguish physical receive/transmit errors from discarded frames, and the ports page displays errors and discards separately. Errors point administrators to cabling, connectors, speed/duplex negotiation and the physical port. Discards-only alerts instead suggest checking congestion, buffer exhaustion, Storm Control, QoS/rate limiting or traffic filtering rather than incorrectly treating the event as cable damage. Mixed events include both recommendations. Separate thresholds and configurable confirmation over 1–20 consecutive bad cycles suppress isolated bursts; one alert is sent per series and a normal cycle resets it. When IF-MIB packet counters are available, alerts include packets per second and per-direction discard percentages. Setting the discard threshold to `0` restores the legacy combined errors + discards threshold.
 
 The responsive **Incidents** journal adds a persistent lifecycle on top of those confirmed series. An incident is opened only after the configured confirmation cycles; later bad cycles update the same record without another Telegram alert. Errors and discards have independent incidents, while legacy mode uses one combined record. Administrators can move an active incident to **acknowledged / in progress**, storing the authenticated username and timestamp. A normal cycle resolves only the matching incident and emits a recovery notification when `notify_up` is enabled. A later recurrence creates a separate history row with a recurrence number, preserving its duration, latest counter deltas, load, cycle count and initial alert. Deleting a switch closes its open records without recovery spam but retains the history. Authenticated `GET /api/incidents` supports status, kind, text and limit filters, and `POST /api/incidents/<id>/ack` acknowledges an incident; standby write protection applies to the API as well.
+
+The **Analytics** page provides 24-hour, 7-day and 30-day port history with inbound/outbound averages and peaks, separate errors and discards, link speed and confirmed link/speed changes. Detailed samples cover the last 24 hours, while compact hourly aggregates retain totals and peaks for longer periods. Interactive SVG charts include tooltips, keyboard navigation, a tabular data view and mobile layouts without external chart libraries. Port rankings identify recurring errors/discards and link instability; device rankings calculate actual downtime within observed intervals and cap observation gaps so a stopped monitor is not reported as a network-wide outage. Counter resets cannot create negative deltas. Raw counters are retained for two days, hourly and link history for 30 days, and uptime samples for 35 days; existing counters are backfilled once during the automatic migration. Authenticated read-only APIs are available at `GET /api/analytics/port?switch_id=<id>&if_index=<ifIndex>&period=24h|7d|30d` and `GET /api/analytics/rankings?period=24h|7d|30d`.
 
 For production deployments, Switch Monitor includes a Gunicorn configuration and a systemd installer. Its optional active-passive HA mode uses keepalived/VRRP, a local SQLite database on each node and authenticated HTTP(S) snapshot replication — no shared NFS or sshfs database is required. Cluster-aware Git updates and rollback, readiness checks, standby read-only mode and controlled switchover help keep the monitoring service manageable and resilient.
 

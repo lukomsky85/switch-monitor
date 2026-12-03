@@ -1,5 +1,6 @@
 {% extends "base.html" %}{% block body %}
 <div class="card ports-card"><h3>Порты: {{ sw.name }} <span class="muted mono">({{ sw.ip }})</span></h3>
+<p><a class="btn" href="{{ url_for('analytics', switch_id=sw.id, period='24h') }}">{{ icon('activity') }}Графики и аналитика</a></p>
 <p><small class="muted">Своя подпись сохраняется в Switch Monitor и не зависит от таблицы MAC. Она заменяет описание SNMP в интерфейсе и уведомлениях; пустое поле удаляет подпись. Сохраняются подписи и контролируемые порты общей кнопкой внизу.</small></p>
 {% if err %}<p class="dn">Не удалось получить список интерфейсов: {{ err }}</p>{% endif %}
 <form method="post">

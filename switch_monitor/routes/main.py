@@ -253,6 +253,9 @@ def delete(sid):
     close_incidents_for_switch(sid)
     q("DELETE FROM port_labels WHERE switch_id=?", (sid,))
     q("DELETE FROM port_counter_state WHERE switch_id=?", (sid,))
+    q("DELETE FROM port_counters WHERE switch_id=?", (sid,))
+    q("DELETE FROM port_hourly WHERE switch_id=?", (sid,))
+    q("DELETE FROM port_link_history WHERE switch_id=?", (sid,))
     q("DELETE FROM switches WHERE id=?", (sid,))
     return redirect(url_for("index"))
 
