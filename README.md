@@ -16,9 +16,9 @@
 ![SNMP](https://img.shields.io/badge/SNMP-v1%20%2F%20v2c-2563EB)
 ![Telegram](https://img.shields.io/badge/Telegram-alerts%20%2F%20bot-26A5E4?logo=telegram&logoColor=white)
 
-![Главная панель Switch Monitor со списком коммутаторов, их состоянием и методами проверки](docs/images/dashboard.png)
+![Актуальная главная панель Switch Monitor: состояние устройств, фильтры, разделы «Инциденты» и «Аналитика» и меню учётной записи](docs/images/dashboard.png)
 
-*Пример интерфейса с демонстрационными данными.*
+*Снимок актуальной версии интерфейса; все устройства и адреса демонстрационные.*
 
 ## Почему Switch Monitor
 
