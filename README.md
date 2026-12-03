@@ -48,7 +48,12 @@
 - Выбор контролируемых интерфейсов по ifIndex.
 - Ручные подписи портов сохраняются в SQLite независимо от FDB/MAC-таблицы, используются в интерфейсе, сводках и Telegram-уведомлениях; исходное SNMP-описание сохраняется, а пустое поле удаляет подпись.
 - Состояние портов, скорость, входящий и исходящий трафик.
-- Счётчики ошибок и отброшенных пакетов, предупреждения о превышении порогов.
+- Счётчики ошибок и отброшенных пакетов с отдельными настраиваемыми порогами errors и discards. На странице портов эти метрики отображаются раздельно.
+- Telegram-уведомления различают физические ошибки приёма/передачи и отброшенные кадры. При errors рекомендуется проверить кабель, разъёмы, скорость/duplex и порт; при росте только discards сообщение указывает на возможные перегрузку, заполнение буферов, Storm Control, QoS/rate limit или фильтрацию трафика и не выдаёт такое событие за повреждение кабеля. Для смешанного случая выводятся обе рекомендации.
+- Настраиваемое подтверждение от 1 до 20 проблемных циклов подряд подавляет одиночные всплески; уведомление отправляется один раз на серию, а нормальный цикл сбрасывает её. При доступных IF-MIB packet counters сообщение содержит pps и процент отброшенных кадров по направлению. Значение порога discards `0` включает совместимый прежний режим с общим порогом errors + discards.
+- Раздел **«Инциденты»** ведёт отдельный жизненный цикл подтверждённых проблем errors и discards: запись создаётся только после заданного числа проблемных циклов, а последующие превышения обновляют её без повторной Telegram-тревоги. В legacy-режиме ведётся один совмещённый инцидент errors + discards.
+- Статусы **«Активен» → «В работе» → «Завершён»** позволяют принять проблему в работу с сохранением имени администратора и времени. Нормальный цикл автоматически завершает только соответствующий инцидент и отправляет уведомление о восстановлении, если включён параметр `notify_up`.
+- Повторная серия после восстановления создаёт новую запись с номером повтора; журнал хранит длительность, последние дельты, загрузку, число циклов и первое уведомление. Фильтры по статусу, категории, свичу и порту доступны в адаптивном интерфейсе. При удалении свича открытые записи закрываются без recovery-spam, а история сохраняется.
 - История MAC-адресов на портах и поиск клиента по MAC, IP, имени или комментарию.
 - Адресная книга «Устройства» с фильтрами по IP и заполненности имени, поиском по MAC без разделителей, производителю, комментарию и данным MikroTik.
 - Сортировка устройств по имени, MAC, производителю, числовому IPv4 и дате обновления с сохранением выбранного порядка.
@@ -69,6 +74,15 @@
 - Команды Telegram-бота `/status`, `/down` и `/find` с ограничением списка разрешённых чатов.
 - Ежедневный отчёт о состоянии сети.
 - Журнал событий, поиск клиентов и графики истории доступности.
+
+Для интеграции журнала инцидентов доступны аутентифицированные endpoints:
+
+```text
+GET  /api/incidents?status=open|active|acknowledged|resolved|all&kind=port_errors|port_discards|port_combined&q=...&limit=200
+POST /api/incidents/<id>/ack
+```
+
+`limit` принимает значения от 1 до 500. Принятие в работу идемпотентно; завершённый инцидент повторно открыть через ACK нельзя. Как и остальные изменения, POST на standby отклоняется штатной read-only защитой, а снимок SQLite переносит журнал на второй узел.
 
 ### Надёжность и обслуживание
 
@@ -164,6 +178,7 @@ switch-monitor/
     ├── snmp.py                 # BER, SNMP GET/GETNEXT/GETBULK и walk
     ├── network.py              # FDB, клиенты, traps, MikroTik и Ubiquiti
     ├── monitoring.py           # опрос устройств, порты и обслуживание БД
+    ├── incidents.py            # жизненный цикл и история портовых инцидентов
     ├── topology.py             # зависимости, maintenance и uptime
     ├── notifications.py        # очередь и доставка Telegram-уведомлений
     ├── reports.py              # Telegram-бот, отчёты и обнаружение петель
@@ -308,6 +323,10 @@ The dashboard includes a 24-hour outage filter that keeps recovered devices in t
 The responsive device directory includes filters, separator-insensitive MAC search, numeric IPv4 sorting, vendor and MikroTik metadata, safe editing, CSV import and compact mobile cards. Search results keep their padding aligned on desktop while wide tables scroll locally on smaller screens.
 
 Administrators can assign persistent per-ifIndex port labels even when the switch exposes no FDB/MAC table. Labels override SNMP descriptions in the UI, port summaries and Telegram alerts without destroying the original descriptions; clearing a field restores automatic naming. Built-in diagnostics distinguish general SNMP availability from Q-BRIDGE/BRIDGE FDB support and bridge-port mapping. SSH is not currently used for polling or credential storage: a vendor-specific SSH fallback would require a read-only account or key, strict host-key verification and firmware-aware CLI parsing.
+
+Port-counter alerts distinguish physical receive/transmit errors from discarded frames, and the ports page displays errors and discards separately. Errors point administrators to cabling, connectors, speed/duplex negotiation and the physical port. Discards-only alerts instead suggest checking congestion, buffer exhaustion, Storm Control, QoS/rate limiting or traffic filtering rather than incorrectly treating the event as cable damage. Mixed events include both recommendations. Separate thresholds and configurable confirmation over 1–20 consecutive bad cycles suppress isolated bursts; one alert is sent per series and a normal cycle resets it. When IF-MIB packet counters are available, alerts include packets per second and per-direction discard percentages. Setting the discard threshold to `0` restores the legacy combined errors + discards threshold.
+
+The responsive **Incidents** journal adds a persistent lifecycle on top of those confirmed series. An incident is opened only after the configured confirmation cycles; later bad cycles update the same record without another Telegram alert. Errors and discards have independent incidents, while legacy mode uses one combined record. Administrators can move an active incident to **acknowledged / in progress**, storing the authenticated username and timestamp. A normal cycle resolves only the matching incident and emits a recovery notification when `notify_up` is enabled. A later recurrence creates a separate history row with a recurrence number, preserving its duration, latest counter deltas, load, cycle count and initial alert. Deleting a switch closes its open records without recovery spam but retains the history. Authenticated `GET /api/incidents` supports status, kind, text and limit filters, and `POST /api/incidents/<id>/ack` acknowledges an incident; standby write protection applies to the API as well.
 
 For production deployments, Switch Monitor includes a Gunicorn configuration and a systemd installer. Its optional active-passive HA mode uses keepalived/VRRP, a local SQLite database on each node and authenticated HTTP(S) snapshot replication — no shared NFS or sshfs database is required. Cluster-aware Git updates and rollback, readiness checks, standby read-only mode and controlled switchover help keep the monitoring service manageable and resilient.
 

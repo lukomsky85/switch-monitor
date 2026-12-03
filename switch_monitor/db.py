@@ -60,10 +60,42 @@ def init_db():
         in_octets INTEGER, out_octets INTEGER,
         in_errors INTEGER, out_errors INTEGER,
         in_discards INTEGER, out_discards INTEGER,
+        in_packets INTEGER, out_packets INTEGER,
         speed_bps INTEGER,
         PRIMARY KEY(switch_id, if_index, ts)
     );
     CREATE INDEX IF NOT EXISTS port_counters_sw ON port_counters(switch_id, if_index, ts);
+    CREATE TABLE IF NOT EXISTS port_counter_state(
+        switch_id INTEGER NOT NULL, if_index INTEGER NOT NULL,
+        error_streak INTEGER NOT NULL DEFAULT 0,
+        discard_streak INTEGER NOT NULL DEFAULT 0,
+        combined_streak INTEGER NOT NULL DEFAULT 0,
+        error_notified INTEGER NOT NULL DEFAULT 0,
+        discard_notified INTEGER NOT NULL DEFAULT 0,
+        combined_notified INTEGER NOT NULL DEFAULT 0,
+        updated TEXT,
+        PRIMARY KEY(switch_id, if_index)
+    );
+    CREATE TABLE IF NOT EXISTS port_incidents(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        switch_id INTEGER NOT NULL, switch_name TEXT NOT NULL, switch_ip TEXT NOT NULL,
+        if_index INTEGER NOT NULL, port_descr TEXT NOT NULL, port_label TEXT,
+        kind TEXT NOT NULL CHECK(kind IN ('port_errors', 'port_discards', 'port_combined')),
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'acknowledged', 'resolved')),
+        opened_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_seen TEXT NOT NULL,
+        resolved_at TEXT, resolve_reason TEXT,
+        acknowledged_at TEXT, acknowledged_by TEXT,
+        recurrence INTEGER NOT NULL DEFAULT 1,
+        bad_cycles INTEGER NOT NULL DEFAULT 0,
+        last_errors INTEGER NOT NULL DEFAULT 0,
+        last_discards INTEGER NOT NULL DEFAULT 0,
+        last_load_pct REAL,
+        last_details TEXT
+    );
+    CREATE INDEX IF NOT EXISTS port_incidents_status ON port_incidents(status, updated_at);
+    CREATE INDEX IF NOT EXISTS port_incidents_port ON port_incidents(switch_id, if_index, kind, opened_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS port_incidents_open
+        ON port_incidents(switch_id, if_index, kind) WHERE status <> 'resolved';
     CREATE TABLE IF NOT EXISTS mac_moves(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts TEXT, switch_id INTEGER, mac TEXT, if_index INTEGER, vlan INTEGER
@@ -87,6 +119,15 @@ def init_db():
                      ("ubnt_state", "TEXT")):
         if col not in cols:
             c.execute(f"ALTER TABLE switches ADD COLUMN {col} {ddl}")
+    # Пакетные счётчики нужны для процента discards; старая история сохраняется с NULL.
+    pcols = {r[1] for r in c.execute("PRAGMA table_info(port_counters)")}
+    for col in ("in_packets", "out_packets"):
+        if col not in pcols:
+            c.execute(f"ALTER TABLE port_counters ADD COLUMN {col} INTEGER")
+    scols = {r[1] for r in c.execute("PRAGMA table_info(port_counter_state)")}
+    for col in ("error_notified", "discard_notified", "combined_notified"):
+        if col not in scols:
+            c.execute(f"ALTER TABLE port_counter_state ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
     c.execute("UPDATE clients SET name='' WHERE name LIKE '%' || char(65533) || '%'")
     c.execute("UPDATE clients SET comment='' WHERE comment LIKE '%' || char(65533) || '%'")
     ccols = {r[1] for r in c.execute("PRAGMA table_info(clients)")}

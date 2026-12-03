@@ -33,6 +33,18 @@ OID_IFINOCT = "1.3.6.1.2.1.2.2.1.10"      # ifInOctets (32-bit)
 OID_IFOUTOCT = "1.3.6.1.2.1.2.2.1.16"     # ifOutOctets
 
 
+OID_IFINUCAST = "1.3.6.1.2.1.2.2.1.11"    # ifInUcastPkts
+
+
+OID_IFINNUCAST = "1.3.6.1.2.1.2.2.1.12"   # ifInNUcastPkts
+
+
+OID_IFOUTUCAST = "1.3.6.1.2.1.2.2.1.17"   # ifOutUcastPkts
+
+
+OID_IFOUTNUCAST = "1.3.6.1.2.1.2.2.1.18"  # ifOutNUcastPkts
+
+
 OID_IFINERR = "1.3.6.1.2.1.2.2.1.14"      # ifInErrors
 
 

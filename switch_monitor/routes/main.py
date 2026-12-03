@@ -15,6 +15,7 @@ from ..cluster import cluster_am_i_primary
 from ..config import CLUSTER_NODE_ID, CONFIG_FIELDS, DB_PATH, DEFAULTS, HOST_RE, MT_ENCODINGS, TS_FMT
 from ..db import get_settings, now, q
 from ..extensions import app
+from ..incidents import close_incidents_for_switch
 from ..monitoring import CHECK_LOCK, cycle, monitor_health, switch_list
 from ..network import TRAP_STATS, mt_ports_summary
 from ..presentation import ICONS
@@ -249,7 +250,9 @@ def add():
 @app.route("/delete/<int:sid>", methods=["POST"])
 @auth
 def delete(sid):
+    close_incidents_for_switch(sid)
     q("DELETE FROM port_labels WHERE switch_id=?", (sid,))
+    q("DELETE FROM port_counter_state WHERE switch_id=?", (sid,))
     q("DELETE FROM switches WHERE id=?", (sid,))
     return redirect(url_for("index"))
 

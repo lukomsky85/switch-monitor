@@ -55,11 +55,15 @@
 <small>Все события попадают в <a href="{{ url_for('events') }}">журнал</a> и на отдельную <a href="{{ url_for('loops') }}">страницу петель</a>.</small>
 </div>
 <div class="card" style="margin-top:16px"><h3 class="h">{{ icon('gauge') }}Трафик и ошибки на портах</h3>
-<p class="muted" style="margin-top:0">Счётчики ifInOctets/ifOutOctets, ifInErrors/ifOutErrors, ifInDiscards/ifOutDiscards. Для SNMP v2c используются 64-битные HC-счётчики.</p>
+<p class="muted" style="margin-top:0">Счётчики IF-MIB: трафик, ошибки, discards и число пакетов. Для SNMP v2c используются 64-битные HC-счётчики октетов. Если пакетные счётчики доступны, уведомление показывает pps и процент отброшенных кадров.</p>
 <div class="grid2"><div>
 <label class="chk"><input type="checkbox" name="port_counters" {% if s.port_counters == '1' %}checked{% endif %}> Собирать счётчики на контролируемых портах</label>
-<label>Порог новых ошибок и отброшенных кадров за цикл</label><input type="number" name="port_err_threshold" value="{{ s.port_err_threshold }}">
+<label>Физические ошибки за цикл, от</label><input type="number" name="port_err_threshold" value="{{ s.port_err_threshold }}" min="1">
+<label>Отброшенные кадры за цикл, от</label><input type="number" name="port_discard_threshold" value="{{ s.port_discard_threshold }}" min="0">
+<small>Значение 0 включает прежний общий порог errors + discards, заданный полем выше.</small>
 </div><div>
+<label>Проблемных циклов подряд до уведомления</label><input type="number" name="port_alert_cycles" value="{{ s.port_alert_cycles }}" min="1" max="20">
+<small>Уведомление отправляется один раз на серию превышений. Нормальный цикл сбрасывает серию; значение 1 сохраняет немедленную реакцию.</small>
 <label>Предупреждение при загрузке от N% от ifSpeed</label><input type="number" name="port_speed_alert" value="{{ s.port_speed_alert }}" min="50" max="99">
 <small>Только для поднятых портов из списка «Следить».</small>
 </div></div>

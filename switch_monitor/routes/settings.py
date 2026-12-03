@@ -154,6 +154,7 @@ def settings():
         for k, lo, default in (("new_device_quiet_h", 1, "24"), ("moved_device_quiet_m", 5, "30"),
                                 ("loop_window_min", 5, "60"), ("loop_jumps", 2, "4"),
                                 ("loop_quiet_h", 1, "6"), ("port_err_threshold", 1, "10"),
+                                ("port_discard_threshold", 0, "10"), ("port_alert_cycles", 1, "2"),
                                 ("port_speed_alert", 50, "90"),
                                 ("tg_bot_poll", 2, "5"),
                                 ("daily_report_hour", 0, "9"),
@@ -162,6 +163,8 @@ def settings():
                 v = int(request.form.get(k, default))
                 if k == "daily_report_hour":
                     v = max(0, min(23, v))
+                if k == "port_alert_cycles":
+                    v = min(20, v)
                 set_setting(k, str(max(lo, v)))
             except ValueError:
                 set_setting(k, default)
