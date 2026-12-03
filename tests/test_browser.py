@@ -49,6 +49,23 @@ def analytics_switch(switch_factory):
     return sw
 
 
+def _viewport_metrics(page, width):
+    return page.evaluate("""width => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        offenders: [...document.querySelectorAll('body *')].map(element => {
+            const rect = element.getBoundingClientRect();
+            return {
+                tag: element.tagName,
+                id: element.id,
+                class: typeof element.className === 'string' ? element.className : '',
+                left: Math.round(rect.left),
+                right: Math.round(rect.right),
+                text: (element.textContent || '').trim().slice(0, 60),
+            };
+        }).filter(item => item.right > width + 1 || item.left < -1).slice(0, 20),
+    })""", width)
+
+
 def _open_analytics(browser, live_server, sw, width):
     context = browser.new_context(viewport={"width": width, "height": 1000})
     page = context.new_page()
@@ -104,7 +121,8 @@ def test_desktop_analytics_uses_wide_chart_and_table_layout(
         browser, live_server, analytics_switch):
     context, page = _open_analytics(browser, live_server, analytics_switch, 1280)
     try:
-        assert page.evaluate("document.documentElement.scrollWidth") == 1280
+        metrics = _viewport_metrics(page, 1280)
+        assert metrics["scrollWidth"] == 1280, metrics["offenders"]
         assert page.locator("#trafficChart svg .chart-x-axis").count() == 5
         assert page.locator(".ranking-card tbody tr").first.evaluate(
             "element => getComputedStyle(element).display") == "table-row"
@@ -192,7 +210,8 @@ def test_desktop_operations_cards_and_manual_refresh(browser, live_server):
     errors = []
     context, page = _open_operations(browser, live_server, 1280, errors)
     try:
-        assert page.evaluate("document.documentElement.scrollWidth") == 1280
+        metrics = _viewport_metrics(page, 1280)
+        assert metrics["scrollWidth"] == 1280, metrics["offenders"]
         assert page.locator(".operation-check").count() == 6
         assert page.locator(".operations-summary").evaluate(
             "element => getComputedStyle(element).gridTemplateColumns.split(' ').length") == 3
