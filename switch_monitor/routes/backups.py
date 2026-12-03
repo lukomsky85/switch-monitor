@@ -7,7 +7,7 @@ from flask import render_template
 from flask import send_file
 from flask import url_for
 import sqlite3
-from ..backups import _backup_file, create_backup, list_backups, restore_backup
+from ..backups import _backup_file, create_backup, list_backups, restore_backup, verify_backup
 from ..cluster import cluster_am_i_primary
 from ..config import BACKUP_CATEGORIES, BACKUP_INTERVAL_HOURS
 from ..extensions import app
@@ -46,6 +46,20 @@ def backup_download(category, name):
                      download_name=name, conditional=True)
 
 
+@app.route("/backups/<category>/<name>/verify", methods=["POST"])
+@admin_required
+def backup_verify(category, name):
+    try:
+        result = verify_backup(category, name)
+        if result["ok"]:
+            flash(f"Копия {name} проверена: архив и SQLite исправны")
+        else:
+            flash(f"Копия {name} не прошла проверку: {result['error']}")
+    except Exception as e:  # noqa: BLE001
+        flash(f"Проверка не выполнена: {e}")
+    return redirect(url_for("backups_page"))
+
+
 @app.route("/backups/<category>/<name>/restore", methods=["POST"])
 @admin_required
 def backup_restore(category, name):
@@ -71,6 +85,22 @@ def api_backup_create():
         return jsonify(ok=True, backup=create_backup("manual", "manual")), 201
     except Exception as e:  # noqa: BLE001
         return jsonify(ok=False, err=f"не удалось создать резервную копию: {e}"), 500
+
+
+@app.route("/api/backups/<category>/<name>/verify", methods=["POST"])
+@admin_required
+def api_backup_verify(category, name):
+    try:
+        result = verify_backup(category, name)
+        return jsonify(ok=True, verification=result,
+                       message="Архив и SQLite исправны" if result["ok"]
+                       else "Резервная копия не прошла проверку")
+    except FileNotFoundError as e:
+        return jsonify(ok=False, err=str(e)), 404
+    except ValueError as e:
+        return jsonify(ok=False, err=str(e)), 400
+    except Exception as e:  # noqa: BLE001
+        return jsonify(ok=False, err=f"проверка не выполнена: {e}"), 500
 
 
 @app.route("/api/backups/<category>/<name>/restore", methods=["POST"])

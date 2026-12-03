@@ -12,7 +12,7 @@ os.environ["CLUSTER_ENABLED"] = "0"
 os.environ["SECRET_KEY"] = "test-only-secret-key"
 
 from switch_monitor import bootstrap  # noqa: F401,E402
-from switch_monitor import cluster, config, db, incidents, monitoring  # noqa: E402
+from switch_monitor import backups, cluster, config, db, incidents, monitoring, operations, runtime, state  # noqa: E402
 from switch_monitor.extensions import app  # noqa: E402
 from switch_monitor.routes import cluster as cluster_routes  # noqa: E402
 from switch_monitor.routes import main as main_routes  # noqa: E402
@@ -22,8 +22,17 @@ from switch_monitor.routes import main as main_routes  # noqa: E402
 def isolated_db(tmp_path, monkeypatch):
     """Каждый тест получает новую БД и не трогает monitor.db разработчика."""
     path = tmp_path / "monitor-test.db"
-    for module in (config, db, incidents, monitoring, cluster, cluster_routes, main_routes):
+    for module in (config, db, incidents, monitoring, cluster, cluster_routes, main_routes,
+                   operations, backups):
         monkeypatch.setattr(module, "DB_PATH", str(path), raising=False)
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    monkeypatch.setattr(backups, "BACKUP_DIR", str(backup_dir))
+    monkeypatch.setattr(backups, "_backup_loop_state",
+                        {"last_attempt": "", "last_success": "", "last_error": ""})
+    monkeypatch.setattr(operations, "_LAST_DATABASE_CHECK", None)
+    monkeypatch.setattr(runtime, "_background_started", False)
+    state._TASKS.clear()
     monkeypatch.setattr(cluster, "_cluster_role_cache", {"role": "UNKNOWN", "ts": 0.0})
     monkeypatch.setattr(cluster, "_cluster_switchover_in_progress", False)
     db.init_db()

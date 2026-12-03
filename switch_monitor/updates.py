@@ -12,6 +12,7 @@ from .cluster import _cluster_get, _cluster_post, cluster_am_i_primary
 from .config import APP_DIR, CLUSTER_ENABLED, CLUSTER_PEERS, DB_PATH
 from .db import get_settings, now
 from .notifications import notify
+from .state import task_heartbeat
 
 UPDATE_STATE_FILE = os.environ.get(
     "UPDATE_STATE_FILE", os.path.join(os.path.dirname(DB_PATH), "update-state.json"))
@@ -307,6 +308,7 @@ def update_loop():
     """Периодическая проверка обновлений (если auto_update=1)."""
     time.sleep(120)   # стартуем через 2 минуты после запуска
     while True:
+        task_heartbeat("updates")
         try:
             s = get_settings()
             if s.get("auto_update") == "1" and cluster_am_i_primary() and git_is_repo():
@@ -318,8 +320,10 @@ def update_loop():
                         _trigger_restart(2)
                         return   # поток завершается — процесс скоро перезапустится
                     else:
+                        task_heartbeat("updates", msg)
                         print(f"update: не удалось применить: {msg}")
         except Exception as e:  # noqa: BLE001
+            task_heartbeat("updates", str(e))
             print("update check error:", e)
         try:
             interval = max(1, int(get_settings().get("update_check_interval_h", "6")))

@@ -27,7 +27,7 @@
 - **Понятная диагностика.** SNMP-диагностика, задержка, время последней проверки, последнее изменение состояния и полный текст ошибки доступны прямо в интерфейсе.
 - **Без тяжёлой инфраструктуры.** Flask, SQLite и системные утилиты; отдельные PostgreSQL, Redis или Elasticsearch не нужны.
 - **Готово к production.** Gunicorn, systemd, проверки готовности, ограничение записи на standby и автоматическое обслуживание SQLite.
-- **Резервное копирование из коробки.** Автоматические и ручные gzip-копии, скачивание, восстановление и защитный снимок перед восстановлением.
+- **Резервное копирование из коробки.** Автоматические и ручные gzip-копии, проверка выбранного архива без восстановления, скачивание, восстановление и защитный снимок перед восстановлением.
 - **Два узла без общей сетевой БД.** Локальная SQLite на каждом сервере, HTTP(S)-репликация снимков и VIP через keepalived/VRRP. Одиночный узел можно перевести в primary через веб-интерфейс после одноразовой регистрации системного помощника.
 
 ## Возможности
@@ -124,6 +124,36 @@ POST /api/incidents/<id>/ack
 - Автоматические `PRAGMA optimize` и WAL checkpoint; ручной `VACUUM` по запросу.
 - Production-конфигурация Gunicorn с одним worker и несколькими потоками.
 
+### Эксплуатационная готовность
+
+Административная страница **«Эксплуатация»** (`/operations`) собирает состояние SQLite, опроса, расписания резервных копий, фоновых задач, HA и Git в одном представлении. Сводка обновляется без перезагрузки страницы каждые 10 секунд; в скрытой вкладке запросы приостанавливаются.
+
+- **Быстрый локальный статус.** `GET /api/operations/status` не выполняет Git fetch, Telegram- и SNMP-запросы и не обращается по HTTP к соседним HA-узлам. Сведения о соседях берутся из кэша последних heartbeat, а Git-состояние — из локального репозитория. Путь к файлу БД в API не возвращается.
+- **Контроль фоновых задач.** Каждый рабочий цикл оставляет heartbeat; интерфейс показывает запуск, последнюю итерацию, завершение и последнюю ошибку. Необработанный выход потока фиксируется как остановка и не маскируется автоматическим перезапуском. Токены Telegram и логины/пароли в URL ошибок маскируются.
+- **Полная проверка БД только по запросу.** Кнопка «Проверить БД» выполняет `PRAGMA integrity_check` и `PRAGMA foreign_key_check` через отдельное SQLite-подключение с `PRAGMA query_only=ON`. Содержимое базы не изменяется, повторный параллельный запуск отклоняется с HTTP 409. Результат последней проверки хранится в памяти текущего процесса; на standby разрешено такое же read-only чтение локальной реплики.
+- **Проверка резервной копии без restore.** Для конкретного `.db.gz` вычисляются SHA-256 и распакованный размер, архив распаковывается во временный файл, затем выполняются `integrity_check`, проверка обязательных таблиц `switches`/`settings` и подсчёт основных записей. Рабочая БД не заменяется. Последний результат сохраняется в таблице `backup_checks` и отображается рядом с файлом; запись истории доступна только на primary.
+- **Понятные статусы.** Карточки различают «Норма», «Внимание» и «Критично». На standby пауза опроса и отключённое локальное расписание копий не считаются ошибкой, а устаревшая реплика и несколько активных primary отмечаются как критические состояния.
+
+Для автоматизации доступны endpoints:
+
+```text
+GET  /operations
+GET  /api/operations/status
+POST /api/operations/database-check
+POST /backups/<category>/<name>/verify
+POST /api/backups/<category>/<name>/verify
+```
+
+Все они требуют роль администратора. Успешная ручная проверка БД и попытка проверки существующего архива попадают в аудит как `database.check` и `backup.verify`. Ответы эксплуатационного API и health-check имеют `Cache-Control: no-store`.
+
+Health-check разделены по назначению, при этом прежние URL сохранены:
+
+| URL | Назначение |
+|---|---|
+| `/healthz/live` | Liveness процесса без проверки БД, опроса и HA; всегда не требует авторизации |
+| `/healthz` | Прежняя проверка watchdog опроса; возвращает 503 при зависании |
+| `/healthz/ready` | Readiness для keepalived: читаемая БД на любом узле и свежий опрос на primary |
+
 ### Если коммутатор не отдаёт MAC-таблицу
 
 На странице **«Порты»** можно вручную подписать любой полученный интерфейс: например, `Аплинк на ядро` или `Кабинет 12`. Для этого не нужны FDB и MAC-адреса. Подписи не перезаписываются при SNMP-опросе, входят в обычные резервные копии БД и реплицируются на standby вместе со снимком SQLite.
@@ -160,6 +190,7 @@ sudo bash install.sh single 8080
 ```bash
 systemctl status switch-monitor
 journalctl -u switch-monitor -f
+curl http://127.0.0.1:8080/healthz/live
 curl http://127.0.0.1:8080/healthz/ready
 ```
 
@@ -185,7 +216,7 @@ gunicorn --config gunicorn.conf.py app:app
 
 ## Автоматические тесты и CI
 
-Тестовый набор использует временную SQLite-базу для каждой проверки и не изменяет рабочий `monitor.db`. Внешние SNMP- и Telegram-запросы не выполняются. Покрыты миграции и идемпотентный backfill, SNMP-дельты и сбросы счётчиков, подтверждение errors/discards, жизненный цикл инцидентов, API, CSRF, standby read-only, межузловая авторизация и SHA-256/целостность HA-снимков. Отдельная security-группа проверяет матрицу ролей, Basic Auth по БД, cookie-флаги, idle/absolute expiry, завершение сессий, rate limit, защиту последнего администратора и маскирование секретов. Chromium-проверки открывают настоящие страницы входа и аналитики на мобильной и desktop-ширине, проверяют вход/выход, права наблюдателя, оси, отсутствие переполнения, tooltip и автообновление.
+Тестовый набор использует временную SQLite-базу и отдельный каталог резервных копий для каждой проверки и не изменяет рабочий `monitor.db`. Внешние SNMP- и Telegram-запросы не выполняются. Покрыты миграции и идемпотентный backfill, SNMP-дельты и сбросы счётчиков, подтверждение errors/discards, жизненный цикл инцидентов, API, CSRF, standby read-only, межузловая авторизация и SHA-256/целостность HA-снимков. Отдельная security-группа проверяет матрицу ролей, Basic Auth по БД, cookie-флаги, idle/absolute expiry, завершение сессий, rate limit, защиту последнего администратора и маскирование секретов. Эксплуатационные тесты проверяют liveness/readiness, RBAC, `no-store`, отсутствие пути к БД и внешних запросов в быстрой сводке, блокировку параллельного `integrity_check`, heartbeat и маскирование URL-секретов, коды ошибок API, аудит, сохранение результата проверки архива и неизменность рабочей БД. Chromium-проверки открывают настоящие страницы входа, аналитики и эксплуатации на мобильной и desktop-ширине, проверяют вход/выход, права наблюдателя, оси, отсутствие переполнения, tooltip, автообновление и ручной запуск полной проверки SQLite.
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
@@ -228,7 +259,8 @@ switch-monitor/
     ├── users.py                # PBKDF2, пользователи и серверные сессии
     ├── audit.py                # аудит действий и маскирование секретов
     ├── cluster.py              # HA, репликация и standby read-only
-    ├── backups.py              # создание и восстановление резервных копий
+    ├── backups.py              # копии, проверка архивов и восстановление
+    ├── operations.py           # локальная эксплуатационная сводка и read-only проверка БД
     ├── updates.py              # Git-предпросмотр, обновление и откат
     ├── snmp.py                 # BER, SNMP GET/GETNEXT/GETBULK и walk
     ├── network.py              # FDB, клиенты, traps, MikroTik и Ubiquiti
@@ -342,7 +374,7 @@ sudo bash install.sh slave IP_PRIMARY 8080
 | `BACKUP_KEEP_WEEKLY` | `4` | Количество недельных копий |
 | `BACKUP_KEEP_MANUAL` | `20` | Количество ручных копий |
 | `TRUSTED_HOSTS` | пусто | Доверенные Host для reverse-proxy, через запятую |
-| `MONITOR_STALE_AFTER` | `0` | Watchdog активного опроса; `0` отключает проверку зависания |
+| `MONITOR_STALE_AFTER` | `0` | Watchdog активного опроса; `0` выбирает автоматический предел `3 × interval + 60 с` |
 | `DB_MAINTENANCE_INTERVAL` | `86400` | Интервал обслуживания SQLite в секундах |
 | `GUNICORN_THREADS` | `8` | Число потоков единственного worker |
 | `SNMP_TRAP_PORT` | `162` | UDP-порт приёма SNMP traps |
@@ -394,13 +426,15 @@ The **Analytics** page provides 24-hour, 7-day and 30-day port history with inbo
 
 For production deployments, Switch Monitor includes a Gunicorn configuration and a systemd installer. Its optional active-passive HA mode uses keepalived/VRRP, a local SQLite database on each node and authenticated HTTP(S) snapshot replication — no shared NFS or sshfs database is required. Cluster-aware Git updates and rollback, readiness checks, standby read-only mode and controlled switchover help keep the monitoring service manageable and resilient.
 
+The administrator-only **Operations** page provides a fast local summary of SQLite, polling, backup scheduling, background-thread heartbeats, cached HA peer state and the local Git checkout without Git fetch, Telegram, SNMP or peer HTTP requests. A manual query-only database check runs full `integrity_check` and `foreign_key_check` with concurrent-run protection. Individual `.db.gz` archives can be verified in a temporary file — including SHA-256, SQLite integrity and required tables — without restoring or replacing the live database; the latest result is stored in `backup_checks`. `/healthz/live` is a separate process liveness endpoint, while the existing `/healthz` and `/healthz/ready` retain their previous behavior.
+
 Public HTTPS updates require no token and run without interactive Git prompts. Before applying an update, the dashboard previews the exact target commit, commit messages, changed files and diff summary, with dependency and installer warnings. Diverged branches are blocked instead of being merged automatically.
 
 A single node can become the cluster primary from **Settings → Cluster**. The setup form accepts a free VIP, prefix length, network interface and optional standby IP. A root-owned helper registered by the installer performs the system changes; the web application only submits a validated JSON request and never receives the generated cluster secrets. Existing installations must rerun the updated installer once in `single` mode with their current port to register this helper before the button becomes available.
 
 **Project structure:** `app.py` remains the compatible entry point, while the `switch_monitor` package separates configuration, SQLite, authentication, HA, backups, Git updates, SNMP, network integrations, monitoring, notifications, reports and runtime startup. Web handlers live in `switch_monitor/routes/`, and Jinja templates live in `switch_monitor/templates/`. Routes share one Flask object without Blueprint prefixes, preserving existing URLs and endpoint names. Copy or install the whole repository, including the package and both subdirectories; `app.py` alone is no longer sufficient.
 
-**Tests and CI:** install `requirements-dev.txt` and run `python -m pytest -q`, or select `-m 'not browser'` / `-m browser`. Each test uses a temporary SQLite database. The suite covers migrations, SNMP deltas, incidents, authenticated APIs, HA snapshot integrity, RBAC, session expiry, login throttling, secret redaction and real Chromium login/logout and responsive layouts. GitHub Actions runs both groups on every push and pull request.
+**Tests and CI:** install `requirements-dev.txt` and run `python -m pytest -q`, or select `-m 'not browser'` / `-m browser`. Each test uses a temporary SQLite database and backup directory. The suite covers migrations, SNMP deltas, incidents, authenticated APIs, HA snapshot integrity, RBAC, session expiry, login throttling, secret redaction, operational diagnostics, backup verification without restore and real Chromium login/logout, responsive layouts and manual database checks. GitHub Actions runs both groups on every push and pull request.
 
 **Quick start:**
 

@@ -16,7 +16,7 @@ import time
 from .config import CLUSTER_ENABLED, CLUSTER_MAX_SNAPSHOT_BYTES, CLUSTER_NODE_ID, CLUSTER_PEERS, CLUSTER_REPLICATION_INTERVAL, CLUSTER_REPLICATION_STALE_AFTER, CLUSTER_REPLICATION_TIMEOUT, CLUSTER_ROLE_FILE, CLUSTER_SECRET, CLUSTER_SWITCHOVER_FILE, CLUSTER_TLS_VERIFY, DB_PATH
 from .db import now, q
 from .extensions import app
-from .state import MONITOR_WAKE
+from .state import MONITOR_WAKE, task_heartbeat
 
 _cluster_role_cache = {"role": "UNKNOWN", "ts": 0.0}
 
@@ -53,6 +53,8 @@ def standby_write_guard():
     """Изменения принимает только primary, иначе локальные БД узлов разойдутся."""
     if request.path in ("/api/cluster/replicate", "/api/cluster/update/apply") and request.method == "POST":
         return None                          # внутренние Bearer endpoints; изменения кода/реплики контролирует primary
+    if request.path == "/api/operations/database-check" and request.method == "POST":
+        return None                          # query_only integrity_check разрешён и на standby
     if request.method not in ("GET", "HEAD", "OPTIONS") and _cluster_switchover_in_progress:
         msg = "Выполняется контролируемый switchover; изменения временно приостановлены."
         if request.path.startswith("/api/"):
@@ -411,8 +413,10 @@ def cluster_release_primary():
 
 def cluster_loop():
     while True:
+        task_heartbeat("cluster")
         try:
             _cluster_poll_peers()
         except Exception as e:  # noqa: BLE001
+            task_heartbeat("cluster", str(e))
             print("cluster peer error:", e)
         time.sleep(CLUSTER_REPLICATION_INTERVAL)

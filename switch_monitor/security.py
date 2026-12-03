@@ -32,7 +32,10 @@ def security_headers(response):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "same-origin")
-    if request.endpoint in ("login", "account", "users_page", "audit_page"):
+    if request.endpoint in (
+            "login", "account", "users_page", "audit_page", "operations_page",
+            "api_operations_status", "api_database_check",
+            "healthz", "healthz_live", "healthz_ready"):
         response.headers["Cache-Control"] = "no-store"
     return response
 

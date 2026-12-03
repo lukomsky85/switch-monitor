@@ -148,6 +148,12 @@ def api_switches():
                    stale=monitor["primary"] and monitor["stale"], monitor=monitor)
 
 
+@app.route("/healthz/live")
+def healthz_live():
+    """Liveness процесса: не зависит от БД, опроса, Git и состояния HA."""
+    return jsonify(ok=True, node_id=CLUSTER_NODE_ID)
+
+
 @app.route("/healthz")
 def healthz():
     """Без авторизации: 503, если текущий опрос завис или успешных циклов давно не было."""

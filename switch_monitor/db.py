@@ -77,6 +77,17 @@ def init_db():
     );
     CREATE INDEX IF NOT EXISTS audit_log_time ON audit_log(ts, id);
     CREATE INDEX IF NOT EXISTS audit_log_user ON audit_log(username, ts);
+    CREATE TABLE IF NOT EXISTS backup_checks(
+        backup_id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        name TEXT NOT NULL,
+        checked_at TEXT NOT NULL,
+        ok INTEGER NOT NULL,
+        error TEXT NOT NULL DEFAULT '',
+        sha256 TEXT NOT NULL DEFAULT '',
+        uncompressed_bytes INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS backup_checks_time ON backup_checks(checked_at);
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS events(
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, text TEXT

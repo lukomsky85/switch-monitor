@@ -10,6 +10,7 @@ from .db import get_settings, now, q
 from .network import LOOP_QUIET, _client_label, _switch_label
 from .notifications import build_proxies, notify, send_telegram
 from .oui import oui_lookup
+from .state import task_heartbeat
 from .routes.clients import _norm_mac_query
 
 def _tg_allowed_chats():
@@ -132,6 +133,7 @@ def tg_bot_loop():
     time.sleep(20)
     last_offset = 0
     while True:
+        task_heartbeat("telegram_bot")
         try:
             s = get_settings()
             if s.get("tg_bot_enabled") != "1" or not cluster_am_i_primary():
@@ -162,6 +164,7 @@ def tg_bot_loop():
                 if reply:
                     send_telegram(reply, s)
         except Exception as e:  # noqa: BLE001
+            task_heartbeat("telegram_bot", str(e))
             print("tg_bot error:", e)
         try:
             time.sleep(max(2, int(get_settings().get("tg_bot_poll", "5") or 5)))
@@ -260,6 +263,7 @@ def daily_report_loop():
     """Раз в день в заданный час отправляет сводку в Telegram."""
     time.sleep(60)
     while True:
+        task_heartbeat("daily_report")
         try:
             s = get_settings()
             if s.get("daily_report") == "1" and cluster_am_i_primary():
@@ -273,6 +277,7 @@ def daily_report_loop():
                     send_telegram(text, s)
                     _LAST_DAILY_SEND["date"] = today
         except Exception as e:  # noqa: BLE001
+            task_heartbeat("daily_report", str(e))
             print("daily_report error:", e)
         # Проверяем раз в 30 минут — час ровно ловим с задержкой не более 30 мин
         time.sleep(1800)

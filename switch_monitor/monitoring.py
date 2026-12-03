@@ -20,7 +20,7 @@ from .incidents import sync_port_incident
 from .network import _fmt_ticks, _is_ubnt_device, _parse_ubnt_model, _port_descr, last_clients_text, read_ubnt_wireless
 from .notifications import emit, flush_outbox, flush_pending, notify
 from .snmp import OID_ALIAS, OID_IFDESCR, OID_IFHCINOCT, OID_IFHCOUTOCT, OID_IFHIGHSPEED, OID_IFINDISC, OID_IFINERR, OID_IFINNUCAST, OID_IFINOCT, OID_IFINUCAST, OID_IFOUTDISC, OID_IFOUTERR, OID_IFOUTNUCAST, OID_IFOUTOCT, OID_IFOUTUCAST, OID_IFSPEED, OID_IFSTATUS, OID_SYSNAME, OID_UPTIME, SnmpError, UBNT_OID_SYSDESCR, snmp_request
-from .state import MONITOR_WAKE
+from .state import MONITOR_WAKE, task_heartbeat
 from .topology import is_in_maintenance, is_parent_down, record_uptime, switch_depth
 
 _db_maintenance_lock = threading.Lock()
@@ -793,6 +793,7 @@ def monitor_loop():
     last_prune = 0
     last_maintenance = 0.0
     while True:
+        task_heartbeat("monitor")
         try:
             if cluster_am_i_primary():
                 cycle()
@@ -810,6 +811,7 @@ def monitor_loop():
                         print("db maintenance error:", e)
                     last_maintenance = time.monotonic()
         except Exception as e:  # noqa: BLE001
+            task_heartbeat("monitor", str(e))
             print("monitor error:", e)
         try:
             interval = max(5, int(get_settings()["interval"]))

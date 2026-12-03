@@ -1,6 +1,6 @@
 {% extends "base.html" %}{% block body %}
 <div class="settings-head"><div><h2>Настройки</h2><p>Параметры сгруппированы по задачам. Изменения во всех разделах сохраняются одной кнопкой.</p></div>
-<button type="submit" form="settings-form" class="primary settings-save">{{ icon('save') }} Сохранить настройки</button></div>
+<div class="operations-actions"><a class="btn" href="{{ url_for('operations_page') }}">{{ icon('activity') }} Эксплуатация</a><button type="submit" form="settings-form" class="primary settings-save">{{ icon('save') }} Сохранить настройки</button></div></div>
 <div class="settings-layout">
 <div class="settings-nav" role="tablist" aria-label="Разделы настроек">
 <a class="settings-tab" id="tab-monitoring" href="#panel-monitoring" role="tab" aria-controls="panel-monitoring" aria-selected="true" data-settings-tab="monitoring">{{ icon('activity') }}Мониторинг</a>

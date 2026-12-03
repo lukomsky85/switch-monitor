@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% block head %}<style>
+.operations-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.operation-check{position:relative;margin:0;padding:15px 16px 15px 19px;border-left:4px solid var(--ok)}
+.operation-check[data-status=warning]{border-left-color:var(--warn)}.operation-check[data-status=critical]{border-left-color:var(--bad)}
+.operation-check h3{font-size:15px;margin:0 0 7px}.operation-check p{margin:0;overflow-wrap:anywhere}.operation-check .check-top{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:7px}
+.operation-check .check-top h3{margin:0}.operation-check small{display:block;margin-top:7px;overflow-wrap:anywhere}
+.op-pill-warning{background:var(--warn-bg);color:var(--warn)}
+.operations-meta{display:grid;gap:9px;margin:12px 0 0}.operations-meta>div{display:flex;justify-content:space-between;gap:16px;border-bottom:1px solid var(--line);padding-bottom:8px}.operations-meta>div:last-child{border-bottom:0;padding-bottom:0}.operations-meta dt{color:var(--muted)}.operations-meta dd{margin:0;text-align:right;overflow-wrap:anywhere}
+.operations-actions{display:flex;gap:10px;flex-wrap:wrap}.operations-actions .btn{min-height:44px}.operations-refresh{min-height:44px}
+#operations-error{margin-bottom:14px}.operations-note{line-height:1.6}.operations-note code{overflow-wrap:anywhere}
+#database-check-result{margin-top:14px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);overflow-wrap:anywhere}#database-check-result:empty{display:none}
+#database-check-result ul{margin:8px 0 0;padding-left:20px}.runtime-error{white-space:normal;min-width:180px;max-width:380px;overflow-wrap:anywhere}.runtime-empty{padding:22px;text-align:center}
+.ha-local{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:12px}.ha-local .card{margin:0}
+@media(max-width:1000px){.operations-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.ha-local{grid-template-columns:1fr}}
+@media(max-width:720px){.operations-summary{grid-template-columns:1fr}.operations-head .dashboard-actions{width:100%}.operations-head .dashboard-actions .btn{flex:1}.operations-meta>div{align-items:flex-start;flex-direction:column;gap:3px}.operations-meta dd{text-align:left}.runtime-table{min-width:0}.runtime-table,.runtime-table tbody{display:block}.runtime-table thead{display:none}.runtime-table tbody{display:grid;gap:12px}.runtime-table tbody tr{display:block;padding:12px 14px;border:1px solid var(--line);border-radius:8px}.runtime-table tbody td{display:block;padding:5px 0;border:0;white-space:normal}.runtime-table td[data-label]:before{content:attr(data-label);display:block;margin-bottom:2px;color:var(--muted);font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}.runtime-error{min-width:0;max-width:none}.operations-actions{width:100%}.operations-actions .btn{flex:1;justify-content:center}}
+@media(prefers-reduced-motion:reduce){.operations-refresh .ic{animation:none}}
+</style>{% endblock %}
+{% block body %}
+<div class="dashboard-head operations-head"><div><div class="eyebrow">Администрирование</div><h1>Эксплуатация</h1><p>Локальное состояние службы, SQLite, фоновых задач, резервных копий и HA.</p></div>
+<div class="dashboard-actions"><a class="btn" href="{{ url_for('backups_page') }}">{{ icon('save') }} Резервные копии</a><a class="btn" href="{{ url_for('settings') }}">{{ icon('sliders') }} Настройки</a></div></div>
+<div class="toolbar2"><span id="operations-status" class="pill unknown">Загрузка состояния…</span><small id="operations-generated" class="muted"></small><span class="grow"></span>
+<label class="chk" style="margin:0"><input type="checkbox" id="operations-auto" checked> Обновлять каждые 10 с</label>
+<button type="button" class="btn operations-refresh" id="operations-refresh">{{ icon('refresh') }} Обновить</button></div>
+<div class="flash" id="operations-error" role="alert" hidden></div>
+<div class="operations-summary" id="operations-checks" aria-live="polite"><div class="card muted">Получаю локальное состояние…</div></div>
+<div class="grid2">
+<section class="card"><h3 class="h">{{ icon('activity') }}Узел и мониторинг</h3><dl class="operations-meta">
+<div><dt>Узел</dt><dd class="mono" id="node-id">—</dd></div><div><dt>Роль</dt><dd id="node-role">—</dd></div>
+<div><dt>Опрос</dt><dd id="monitor-details">—</dd></div><div><dt>Последний цикл</dt><dd class="mono" id="monitor-cycle">—</dd></div>
+</dl></section>
+<section class="card"><h3 class="h">{{ icon('save') }}SQLite и резервные копии</h3><dl class="operations-meta">
+<div><dt>БД и WAL</dt><dd id="database-size">—</dd></div><div><dt>Страницы / свободно</dt><dd id="database-pages">—</dd></div>
+<div><dt>Расписание</dt><dd id="backup-schedule">—</dd></div><div><dt>Последняя копия</dt><dd id="backup-latest">—</dd></div>
+</dl></section>
+</div>
+<section class="card"><div class="settings-head" style="margin-bottom:10px"><div><h3 class="h">{{ icon('check-circle') }}Полная проверка SQLite</h3><p>Запускается только вручную. Используются <code>PRAGMA query_only=ON</code>, <code>integrity_check</code> и <code>foreign_key_check</code>; содержимое БД не изменяется.</p></div>
+<button type="button" class="btn primary" id="database-check">{{ icon('activity') }} Проверить БД</button></div>
+<small>Проверка может занять время на большой базе. Повторный запуск во время выполнения возвращает состояние «занято», не создавая вторую проверку. На standby также выполняется только чтение локальной реплики.</small>
+<div id="database-check-result" role="status" aria-live="polite"></div></section>
+<section class="card tablecard"><div style="padding:18px 18px 4px"><h3 class="h">{{ icon('activity') }}Фоновые задачи</h3><p class="muted">Heartbeat фиксирует итерации циклов. Аварийный выход потока отображается как остановка; автоматический перезапуск не скрывает проблему.</p></div>
+<div class="scroll"><table class="runtime-table"><thead><tr><th>Задача</th><th>Состояние</th><th>Heartbeat</th><th>Запущена</th><th>Завершена</th><th>Последняя ошибка</th></tr></thead><tbody id="runtime-tasks"><tr><td colspan="6" class="runtime-empty muted">Загрузка…</td></tr></tbody></table></div></section>
+<section class="card" id="ha-section"><h3 class="h">{{ icon('router') }}HA active-passive</h3><div id="ha-content" class="muted">Загрузка…</div></section>
+<section class="card"><h3 class="h">{{ icon('refresh') }}Git и диагностические endpoints</h3><dl class="operations-meta">
+<div><dt>Репозиторий</dt><dd id="git-repository">—</dd></div><div><dt>Состояние</dt><dd id="git-state">—</dd></div></dl>
+<p class="operations-note"><small>Liveness: <code>GET /healthz/live</code> проверяет только ответ процесса. Старые <code>/healthz</code> и <code>/healthz/ready</code> сохраняют прежнюю семантику. Эта сводка не выполняет Git fetch, Telegram- и SNMP-запросы и не обращается по HTTP к соседним узлам.</small></p></section>
+<script>
+(function(){
+var loading=false,checking=false,timer=null;
+var statusUrl={{ url_for('api_operations_status')|tojson }},checkUrl={{ url_for('api_database_check')|tojson }};
+var labels={ok:'Норма',warning:'Внимание',critical:'Критично'};
+function esc(value){return String(value==null?'':value).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function pill(status,text){var cls=status==='ok'?'up':status==='critical'?'down':status==='warning'?'unknown op-pill-warning':'unknown';return '<span class="pill '+cls+'">'+esc(text||labels[status]||status)+'</span>';}
+function setText(id,value){document.getElementById(id).textContent=value==null||value===''?'—':value;}
+function renderChecks(items){
+ document.getElementById('operations-checks').innerHTML=items.map(function(c){return '<article class="card operation-check" data-check-id="'+esc(c.id)+'" data-status="'+esc(c.status)+'"><div class="check-top"><h3>'+esc(c.title)+'</h3>'+pill(c.status)+'</div><p>'+esc(c.summary)+'</p>'+(c.error?'<small class="dn">'+esc(c.error)+'</small>':'')+'</article>';}).join('');
+}
+function renderTasks(tasks){
+ var body=document.getElementById('runtime-tasks');
+ if(!tasks.length){body.innerHTML='<tr><td colspan="6" class="runtime-empty muted">Фоновые задачи не запускались в этом процессе. Это нормально для одноразовой проверки или тестового клиента.</td></tr>';return;}
+ body.innerHTML=tasks.map(function(t){var heartbeat=t.last_heartbeat||'—';if(t.heartbeat_age_sec!=null)heartbeat+=' · '+t.heartbeat_age_sec+' с назад';return '<tr><td data-label="Задача"><b>'+esc(t.label)+'</b><div class="sub mono">'+esc(t.name)+'</div></td><td data-label="Состояние">'+pill(t.alive?'ok':'critical',t.alive?'работает':'остановлена')+'</td><td data-label="Heartbeat" class="mono">'+esc(heartbeat)+'</td><td data-label="Запущена" class="mono">'+esc(t.started_at||'—')+'</td><td data-label="Завершена" class="mono">'+esc(t.finished_at||'—')+'</td><td data-label="Последняя ошибка" class="runtime-error '+(t.last_error?'dn':'muted')+'">'+esc(t.last_error||'—')+'</td></tr>';}).join('');
+}
+function renderHa(cluster){
+ var box=document.getElementById('ha-content');
+ if(!cluster.enabled){box.innerHTML='<span class="pill unknown">SINGLE</span><p>Одиночный узел. VIP и репликация не требуются.</p>';return;}
+ var r=cluster.replication||{},h='<div class="ha-local"><div class="card"><b>Роль узла</b><p>'+pill(cluster.primary?'ok':'',cluster.primary?'PRIMARY':'STANDBY / READ-ONLY')+'</p><small class="mono">'+esc(cluster.node_id)+'</small></div><div class="card"><b>Репликация</b><p>'+pill(r.stale?'critical':'ok',cluster.primary?'Этот узел отдаёт снимки':r.healthy?'Локальная реплика свежая':'Реплика устарела или отсутствует')+'</p><small>Возраст: '+esc(r.age_sec==null?'—':r.age_sec+' с')+' · предел: '+esc(r.max_age_sec)+' с</small></div></div>';
+ if(r.last_success)h+='<p><b>Последний успешный снимок:</b> <span class="mono">'+esc(r.last_success)+'</span>; '+esc(r.bytes)+' байт</p>';
+ if(r.last_error)h+='<p class="dn">'+esc(r.last_error)+'</p>';
+ if(cluster.nodes&&cluster.nodes.length){h+='<div class="scroll"><table style="min-width:780px"><thead><tr><th>Узел</th><th>Роль</th><th>Доступность</th><th>БД</th><th>Последний heartbeat</th><th>Возраст</th></tr></thead><tbody>'+cluster.nodes.map(function(n){return '<tr><td><code>'+esc(n.node_id)+'</code>'+(n.is_me?' <small>(этот)</small>':'')+'<div class="sub mono">'+esc(n.ip||n.hostname)+'</div></td><td>'+esc(n.is_primary?'PRIMARY':n.vrrp_role||'UNKNOWN')+'</td><td>'+pill(n.alive?'ok':'critical',n.alive?'доступен':'недоступен')+'</td><td>'+pill(n.db_ready?'ok':'critical',n.db_ready?'готова':'ошибка')+'</td><td class="mono">'+esc(n.last_heartbeat||'—')+'</td><td class="mono">'+esc(n.age_sec>=0?n.age_sec+' с':'—')+'</td></tr>';}).join('')+'</tbody></table></div>';}
+ box.innerHTML=h;
+}
+function render(d){
+ var badge=document.getElementById('operations-status');badge.className='pill '+(d.status==='ok'?'up':d.status==='critical'?'down':'unknown op-pill-warning');badge.textContent=labels[d.status]||d.status;
+ setText('operations-generated','Снимок: '+d.generated_at);renderChecks(d.checks||[]);
+ setText('node-id',d.node.id);setText('node-role',d.node.cluster_enabled?(d.node.primary?'PRIMARY':'STANDBY / READ-ONLY'):'SINGLE / PRIMARY');
+ var monitor=d.monitor||{};setText('monitor-details',d.node.cluster_enabled&&!d.node.primary?'Пауза на standby':monitor.stale?'Цикл завис':monitor.running?'Выполняется':'Работает');setText('monitor-cycle',monitor.last_cycle);
+ var database=d.database||{};setText('database-size',database.total_human);setText('database-pages',database.page_count+' / '+database.free_human);
+ var backups=d.backups||{};setText('backup-schedule','Каждые '+backups.interval_hours+' ч'+(backups.primary?' на primary':' · на standby отключено')+(backups.overdue?' · просрочено':''));setText('backup-latest',backups.latest?backups.latest.created+' · '+backups.latest.name:'Нет локальных копий');
+ renderTasks((d.runtime||{}).tasks||[]);renderHa(d.cluster||{});
+ var git=d.git||{};setText('git-repository',git.is_repo?(git.branch+' · '+git.commit):'Не Git-репозиторий');setText('git-state',git.dirty?'Есть локальные изменения':git.is_repo?'Рабочее дерево чистое':'Обновление вручную');
+ if(d.last_database_check)renderDatabaseCheck(d.last_database_check,false);
+}
+function renderDatabaseCheck(result,justCompleted){
+ var box=document.getElementById('database-check-result'),integrity=result.integrity||[],foreign=result.foreign_keys||[];
+ var h='<b>Последняя проверка:</b> '+pill(result.ok?'ok':'critical',result.ok?'Целостность подтверждена':'Обнаружены проблемы');
+ h+='<div style="margin-top:8px">Время: <span class="mono">'+esc(result.checked_at)+'</span> · длительность: '+esc(result.duration_sec)+' с</div>';
+ if(integrity.length)h+='<div style="margin-top:6px">integrity_check: <code>'+esc(integrity.join('; '))+'</code></div>';
+ h+='<div style="margin-top:6px">Нарушений внешних ключей: '+foreign.length+(result.foreign_keys_truncated?' (показаны первые 20)':'')+'</div>';
+ if(foreign.length)h+='<ul>'+foreign.map(function(r){return '<li><code>'+esc(r.table)+'</code>, rowid '+esc(r.rowid)+', parent <code>'+esc(r.parent)+'</code></li>';}).join('')+'</ul>';
+ if(result.error)h+='<p class="dn" style="margin-bottom:0">'+esc(result.error)+'</p>';
+ box.innerHTML=h;if(justCompleted)box.focus();
+}
+function refresh(){if(loading||checking||document.hidden)return Promise.resolve();loading=true;var btn=document.getElementById('operations-refresh');btn.disabled=true;
+ return fetch(statusUrl,{credentials:'same-origin',cache:'no-store'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}).then(function(d){document.getElementById('operations-error').hidden=true;render(d);}).catch(function(e){var box=document.getElementById('operations-error');box.textContent='Не удалось обновить эксплуатационный статус: '+e;box.hidden=false;}).finally(function(){loading=false;btn.disabled=false;});}
+document.getElementById('operations-refresh').addEventListener('click',refresh);
+document.getElementById('database-check').addEventListener('click',function(){if(checking)return;checking=true;var btn=this;btn.disabled=true;btn.textContent='Проверяю SQLite…';document.getElementById('database-check-result').textContent='Выполняется полный integrity_check и foreign_key_check…';
+ fetch(checkUrl,{method:'POST',credentials:'same-origin'}).then(function(r){return r.json().then(function(d){return {response:r,data:d};});}).then(function(result){if(result.response.status===409)throw new Error(result.data.err||'Проверка уже выполняется');if(!result.response.ok||!result.data.ok)throw new Error(result.data.err||'Проверка не выполнена');renderDatabaseCheck(result.data.check,true);}).catch(function(e){document.getElementById('database-check-result').innerHTML='<span class="dn">'+esc(e)+'</span>';}).finally(function(){checking=false;btn.disabled=false;btn.textContent='Проверить БД';refresh();});});
+document.addEventListener('visibilitychange',function(){if(!document.hidden)refresh();});
+timer=setInterval(function(){if(document.getElementById('operations-auto').checked)refresh();},10000);
+refresh();
+})();
+</script>
+{% endblock %}

@@ -4,23 +4,27 @@
 <div class="toolbar2">
 {% if can_write %}<form method="post" action="{{ url_for('backup_create') }}" style="margin:0" onsubmit="this.querySelector('button').disabled=true">
 <button type="submit" class="btn primary">{{ icon('plus') }} Создать копию сейчас</button></form>{% endif %}
+<a class="btn" href="{{ url_for('operations_page') }}">{{ icon('activity') }} Эксплуатация</a>
 <a class="btn" href="{{ url_for('settings') }}">{{ icon('sliders') }} Настройки</a>
 </div>
 <small>Автоматическая копия — каждые {{ interval }} ч, если узел primary. Хранятся: авто — {{ retention.daily }}, еженедельные — {{ retention.weekly }}, ручные и служебные — {{ retention.manual }}. Перед Git-обновлением и восстановлением создаются дополнительные служебные копии.</small>
 </div>
-<div class="card tablecard"><div class="scroll"><table><thead><tr><th>Создана</th><th>Тип</th><th>Файл</th><th>Размер</th><th></th></tr></thead><tbody>
+<div class="card tablecard"><div class="scroll"><table><thead><tr><th>Создана</th><th>Тип</th><th>Файл</th><th>Размер</th><th>Последняя проверка</th><th></th></tr></thead><tbody>
 {% for b in backups %}<tr>
 <td class="mono" style="white-space:nowrap">{{ b.created }}</td>
 <td><span class="tag">{{ category_labels[b.category] }}</span></td>
 <td class="mono" style="white-space:normal;min-width:280px;word-break:break-all">{{ b.name }}</td>
 <td style="white-space:nowrap">{{ b.size_human }}</td>
+<td>{% if b.verification %}{% if b.verification.ok %}<span class="pill up">исправна</span>{% else %}<span class="pill down">ошибка</span>{% endif %}<div class="sub mono">{{ b.verification.checked_at }}</div>{% if b.verification.error %}<div class="sub dn" style="max-width:300px;white-space:normal">{{ b.verification.error }}</div>{% endif %}{% if b.verification.sha256 %}<div class="sub" title="SHA-256: {{ b.verification.sha256 }}">SHA-256 сохранён · {{ b.verification.uncompressed_bytes }} Б без gzip</div>{% endif %}{% else %}<span class="muted">не проверялась</span>{% endif %}</td>
 <td><div class="acts">
+{% if can_write %}<form method="post" action="{{ url_for('backup_verify', category=b.category, name=b.name) }}" style="margin:0" onsubmit="this.querySelector('button').disabled=true">
+<button type="submit" class="ib" title="Проверить архив без восстановления" aria-label="Проверить архив {{ b.name }} без восстановления">{{ icon('check-circle') }}</button></form>{% endif %}
 <a class="ib" href="{{ url_for('backup_download', category=b.category, name=b.name) }}" title="Скачать копию" aria-label="Скачать копию">{{ icon('download') }}</a>
 {% if can_write %}<form method="post" action="{{ url_for('backup_restore', category=b.category, name=b.name) }}" style="margin:0"
  onsubmit="if(!confirm('Восстановить базу данных из {{ b.name }}?\n\nТекущие данные будут заменены. Перед этим автоматически будет создана спасательная копия.'))return false;this.querySelector('button').disabled=true;return true">
 <button type="submit" class="ib danger" title="Восстановить из этой копии" aria-label="Восстановить из этой копии">{{ icon('upload') }}</button></form>{% endif %}
 </div></td></tr>
-{% else %}<tr><td colspan="5" class="empty">Резервных копий пока нет{% if can_write %} — создайте первую вручную или дождитесь автоматического запуска{% endif %}.</td></tr>{% endfor %}
+{% else %}<tr><td colspan="6" class="empty">Резервных копий пока нет{% if can_write %} — создайте первую вручную или дождитесь автоматического запуска{% endif %}.</td></tr>{% endfor %}
 </tbody></table></div></div>
-<small>Восстановление заменяет содержимое локальной БД. В кластере эти действия доступны только на primary; standby показывает свои локальные файлы копий.</small>
+<small>Проверка распаковывает выбранный <code>.db.gz</code> во временный файл, вычисляет SHA-256, запускает SQLite <code>integrity_check</code> и проверяет обязательные таблицы. Рабочая БД не заменяется, а последний результат сохраняется. Восстановление — отдельная операция: оно заменяет содержимое локальной БД. В кластере изменения доступны только на primary; standby показывает свои локальные файлы копий.</small>
 {% endblock %}

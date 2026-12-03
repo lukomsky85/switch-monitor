@@ -15,6 +15,7 @@ from .config import DB_PATH, HIST_MAX_PER_PORT, TS_FMT
 from .db import get_settings, now, q, set_setting
 from .notifications import notify
 from .oui import oui_lookup
+from .state import task_heartbeat
 from .snmp import OID_BPORT_IF, OID_DFDB_PORT, OID_DFDB_STATUS, OID_IFINDEX_PREFIX, OID_QFDB_PORT, OID_QFDB_STATUS, SNMP_TRAP_PORT, SnmpError, TRAP_OID_AUTHFAIL, TRAP_OID_COLDSTART, TRAP_OID_EGPNEIGHBORLOSS, TRAP_OID_LINKDOWN, TRAP_OID_LINKUP, TRAP_OID_SYSUPTIME, TRAP_OID_VAR, TRAP_OID_WARMSTART, UBNT_OID_AIRMAXAC, UBNT_OID_RADIO_CCQ, UBNT_OID_RADIO_ESSID, UBNT_OID_RADIO_FREQ, UBNT_OID_RADIO_MAC, UBNT_OID_RADIO_MODE, UBNT_OID_RADIO_NOISE, UBNT_OID_RADIO_RSSI, UBNT_OID_RADIO_RXRATE, UBNT_OID_RADIO_TABLE, UBNT_OID_RADIO_TXPOWER, UBNT_OID_RADIO_TXRATE, V1_GENERIC_TRAPS, _dec_oid, _decode_value, _read, decode_text, snmp_request, snmp_walk_cols
 from .topology import is_in_maintenance, is_parent_down
 
@@ -363,6 +364,7 @@ def fdb_pass():
 def fdb_loop():
     time.sleep(15)
     while True:
+        task_heartbeat("fdb")
         wait = 60
         try:
             s = get_settings()
@@ -374,6 +376,7 @@ def fdb_loop():
                     from .reports import detect_loops
                     detect_loops()
         except Exception as e:  # noqa: BLE001
+            task_heartbeat("fdb", str(e))
             print("fdb error:", e)
         time.sleep(wait)
 
@@ -705,6 +708,7 @@ def trap_loop():
     sock = None
     last_primary_check = 0
     while True:
+        task_heartbeat("snmp_traps")
         try:
             # Проверяем primary-статус каждые 5 секунд
             if time.time() - last_primary_check > 5:
@@ -737,6 +741,7 @@ def trap_loop():
             else:
                 time.sleep(1)
         except OSError as e:
+            task_heartbeat("snmp_traps", str(e))
             if sock is None:
                 # Вероятно: нет прав на порт < 1024 (CAP_NET_BIND_SERVICE) или порт занят
                 if not TRAP_STATS.get("started"):
@@ -748,6 +753,7 @@ def trap_loop():
                 except Exception: pass
                 sock = None
         except Exception as e:  # noqa: BLE001
+            task_heartbeat("snmp_traps", str(e))
             print("trap listener error:", e)
             time.sleep(30)
             if sock:
@@ -968,10 +974,12 @@ def update_clients(force=False):
 
 def clients_loop():
     while True:
+        task_heartbeat("clients")
         try:
             if cluster_am_i_primary():
                 update_clients()
         except Exception as e:  # noqa: BLE001
+            task_heartbeat("clients", str(e))
             print("mikrotik error:", e)
         try:
             time.sleep(max(15, int(get_settings()["mt_refresh"])))

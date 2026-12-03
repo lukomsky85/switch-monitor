@@ -149,3 +149,59 @@ def test_browser_login_logout_and_viewer_controls(browser, live_server):
         assert errors == []
     finally:
         context.close()
+
+
+def _open_operations(browser, live_server, width, errors):
+    context = browser.new_context(viewport={"width": width, "height": 1000})
+    page = context.new_page()
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(f"{live_server}/login")
+    page.get_by_label("Логин").fill("tester")
+    page.get_by_label("Пароль", exact=True).fill("test-password")
+    page.get_by_role("button", name="Войти").click()
+    page.wait_for_load_state("networkidle")
+    page.goto(f"{live_server}/operations", wait_until="networkidle")
+    page.wait_for_selector('[data-check-id="database"]')
+    return context, page
+
+
+def test_mobile_operations_layout_and_manual_database_check(browser, live_server):
+    errors = []
+    context, page = _open_operations(browser, live_server, 390, errors)
+    try:
+        assert page.evaluate("document.documentElement.scrollWidth") == 390
+        assert page.locator(".operations-summary").evaluate(
+            "element => getComputedStyle(element).gridTemplateColumns.split(' ').length") == 1
+        assert page.locator("#operations-auto").is_checked()
+        assert "Фоновые задачи не запускались" in page.locator("#runtime-tasks").inner_text()
+
+        with page.expect_response(
+                lambda response: "/api/operations/database-check" in response.url,
+                timeout=10_000):
+            page.get_by_role("button", name="Проверить БД").click()
+        page.wait_for_function(
+            "() => document.querySelector('#database-check-result').textContent.includes("
+            "'Целостность подтверждена')")
+        assert "integrity_check: ok" in page.locator("#database-check-result").inner_text()
+        assert errors == []
+    finally:
+        context.close()
+
+
+def test_desktop_operations_cards_and_manual_refresh(browser, live_server):
+    errors = []
+    context, page = _open_operations(browser, live_server, 1280, errors)
+    try:
+        assert page.evaluate("document.documentElement.scrollWidth") == 1280
+        assert page.locator(".operation-check").count() == 6
+        assert page.locator(".operations-summary").evaluate(
+            "element => getComputedStyle(element).gridTemplateColumns.split(' ').length") == 3
+        with page.expect_response(
+                lambda response: "/api/operations/status" in response.url,
+                timeout=10_000):
+            page.locator("#operations-refresh").click()
+        assert page.locator("#operations-error").is_hidden()
+        assert page.locator("#ha-content").inner_text().find("SINGLE") >= 0
+        assert errors == []
+    finally:
+        context.close()

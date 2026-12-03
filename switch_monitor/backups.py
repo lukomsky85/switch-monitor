@@ -1,6 +1,7 @@
 """Создание, хранение и безопасное восстановление резервных копий."""
 from datetime import datetime
 import gzip
+import hashlib
 import os
 import re
 import shutil
@@ -10,8 +11,11 @@ import threading
 import time
 from .cluster import _cluster_apply_snapshot, cluster_am_i_primary
 from .config import BACKUP_CATEGORIES, BACKUP_DIR, BACKUP_INTERVAL_HOURS, BACKUP_KEEP_WEEKLY, BACKUP_NAME_RE, DB_PATH, TS_FMT
+from .db import q
+from .state import task_heartbeat
 
 _backup_lock = threading.RLock()
+_backup_loop_state = {"last_attempt": "", "last_success": "", "last_error": ""}
 
 
 def _backup_file(category, name):
@@ -81,7 +85,88 @@ def list_backups():
                 "age_sec": max(0, int(time.time() - st.st_mtime)),
             })
     out.sort(key=lambda b: b["created"], reverse=True)
+    checks = {r["backup_id"]: dict(r) for r in q("SELECT * FROM backup_checks")}
+    for item in out:
+        check = checks.get(item["id"])
+        if check:
+            check["ok"] = bool(check["ok"])
+            item["verification"] = check
     return out
+
+
+def verify_backup(category, name):
+    """Проверяет gzip и SQLite во временном файле, не изменяя рабочую БД."""
+    backup_id = f"{category}/{name}"
+    result = {
+        "id": backup_id, "ok": False, "checked_at": datetime.now().strftime(TS_FMT),
+        "sha256": "", "uncompressed_bytes": 0, "counts": {}, "error": "",
+    }
+    with _backup_lock:
+        path = _backup_file(category, name)
+        fd, tmp = tempfile.mkstemp(prefix=".verify-", dir=BACKUP_DIR)
+        try:
+            digest = hashlib.sha256()
+            with open(path, "rb") as raw:
+                for chunk in iter(lambda: raw.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            result["sha256"] = digest.hexdigest()
+            # Сначала передаём fd файловому объекту: даже ошибка gzip не оставит
+            # открытый дескриптор временного файла.
+            with os.fdopen(fd, "wb") as raw:
+                with gzip.open(path, "rb") as packed:
+                    while True:
+                        chunk = packed.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        result["uncompressed_bytes"] += len(chunk)
+                        raw.write(chunk)
+            c = sqlite3.connect(tmp, timeout=30)
+            try:
+                errors = [r[0] for r in c.execute("PRAGMA integrity_check")]
+                if errors != ["ok"]:
+                    raise ValueError("integrity_check: " + "; ".join(errors[:3]))
+                tables = {r[0] for r in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+                if not {"switches", "settings"}.issubset(tables):
+                    raise ValueError("архив не является резервной копией Switch Monitor")
+                for table in ("switches", "users", "clients", "port_incidents"):
+                    if table in tables:
+                        result["counts"][table] = int(c.execute(
+                            f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            finally:
+                c.close()
+            result["ok"] = True
+        except Exception as exc:  # noqa: BLE001 — результат проверки показываем администратору
+            result["error"] = str(exc)[:500]
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    q("""INSERT INTO backup_checks(
+        backup_id,category,name,checked_at,ok,error,sha256,uncompressed_bytes)
+        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(backup_id) DO UPDATE SET
+        checked_at=excluded.checked_at,ok=excluded.ok,error=excluded.error,
+        sha256=excluded.sha256,uncompressed_bytes=excluded.uncompressed_bytes""",
+      (backup_id, category, name, result["checked_at"], int(result["ok"]),
+       result["error"], result["sha256"], result["uncompressed_bytes"]))
+    return result
+
+
+def backup_status():
+    """Состояние расписания и последней копии; сами файлы между узлами не реплицируются."""
+    items = list_backups()
+    latest = items[0] if items else None
+    latest_daily = next((item for item in items if item["category"] == "daily"), None)
+    primary = cluster_am_i_primary()
+    max_age = BACKUP_INTERVAL_HOURS * 3600
+    overdue = bool(primary and (
+        latest_daily is None or latest_daily["age_sec"] > max_age + 300))
+    return {
+        "primary": primary, "total": len(items), "latest": latest,
+        "latest_daily": latest_daily, "interval_hours": BACKUP_INTERVAL_HOURS,
+        "overdue": overdue, "loop": dict(_backup_loop_state),
+    }
 
 
 def create_backup(category="manual", reason="manual"):
@@ -158,11 +243,17 @@ def backup_loop():
     """Первый запуск через 20 секунд, далее проверка расписания раз в минуту."""
     time.sleep(20)
     while True:
+        task_heartbeat("backups")
+        _backup_loop_state["last_attempt"] = datetime.now().strftime(TS_FMT)
         try:
             if cluster_am_i_primary():
                 latest = _newest_backup("daily")
                 if not latest or time.time() - os.path.getmtime(latest) >= BACKUP_INTERVAL_HOURS * 3600:
-                    create_backup("daily", "auto")
+                    created = create_backup("daily", "auto")
+                    _backup_loop_state.update(
+                        last_success=created["created"], last_error="")
         except Exception as e:  # noqa: BLE001
+            _backup_loop_state["last_error"] = f"{datetime.now().strftime(TS_FMT)} — {e}"[:500]
+            task_heartbeat("backups", str(e))
             print("backup error:", e)
         time.sleep(60)
