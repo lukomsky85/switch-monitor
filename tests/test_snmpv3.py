@@ -200,6 +200,8 @@ def test_monitoring_uses_hc_counters_for_v2c_and_v3(switch_factory, monkeypatch,
     assert ok and extra["counters"][8]["in_oct"] == 5_000_000_000
     assert extra["counters"][8]["out_oct"] == 6_000_000_000
     assert extra["counters"][8]["speed"] == 1_000_000_000
+    assert extra["counters"][8]["in_oct_bits"] == 64
+    assert extra["counters"][8]["out_oct_bits"] == 64
     assert any(any(oid.startswith(snmp.OID_IFHCINOCT) for oid in batch) for batch in requests)
 
 

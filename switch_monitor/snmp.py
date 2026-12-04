@@ -162,6 +162,42 @@ class SnmpError(Exception):
     pass
 
 
+def counter_delta(current, previous, bits=32, previous_bits=None):
+    """Дельта одного источника; Counter32 учитывает wrap, смена разрядности — baseline."""
+    if current is None or previous is None:
+        return None
+    bits = 64 if int(bits or 32) == 64 else 32
+    previous_bits = bits if previous_bits is None else (
+        64 if int(previous_bits or 32) == 64 else 32)
+    if bits != previous_bits:
+        return None
+    current, previous = int(current), int(previous)
+    modulus = 1 << bits
+    if not (0 <= current < modulus and 0 <= previous < modulus):
+        return None
+    if current >= previous:
+        return current - previous
+    # 64-битный счётчик за время эксплуатации практически не переполняется:
+    # уменьшение значения означает reboot/reset, а не реальный трафик.
+    return current + modulus - previous if bits == 32 else None
+
+
+def traffic_rates(cur_in, prev_in, cur_out, prev_out, dt, speed_bps=0,
+                  in_bits=32, out_bits=32, prev_in_bits=32, prev_out_bits=32):
+    """Возвращает достоверные bps либо None для смены источника/reset/ошибочного скачка."""
+    if dt <= 0:
+        return None
+    d_in = counter_delta(cur_in, prev_in, in_bits, prev_in_bits)
+    d_out = counter_delta(cur_out, prev_out, out_bits, prev_out_bits)
+    if d_in is None or d_out is None:
+        return None
+    rates = (d_in * 8.0 / dt, d_out * 8.0 / dt)
+    # Небольшой допуск компенсирует разницу между временем SNMP-запросов и ts в БД.
+    if speed_bps and max(rates) > float(speed_bps) * 1.10:
+        return None
+    return rates
+
+
 def _blen(n):
     if n < 0x80:
         return bytes([n])

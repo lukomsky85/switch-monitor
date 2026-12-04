@@ -19,7 +19,7 @@ from .db import get_settings, now, q
 from .incidents import sync_port_incident
 from .network import _fmt_ticks, _is_ubnt_device, _parse_ubnt_model, _port_descr, last_clients_text, read_ubnt_wireless
 from .notifications import emit, flush_outbox, flush_pending, notify
-from .snmp import OID_ALIAS, OID_IFDESCR, OID_IFHCINOCT, OID_IFHCOUTOCT, OID_IFHIGHSPEED, OID_IFINDISC, OID_IFINERR, OID_IFINNUCAST, OID_IFINOCT, OID_IFINUCAST, OID_IFOUTDISC, OID_IFOUTERR, OID_IFOUTNUCAST, OID_IFOUTOCT, OID_IFOUTUCAST, OID_IFSPEED, OID_IFSTATUS, OID_SYSNAME, OID_UPTIME, SnmpError, UBNT_OID_SYSDESCR, snmp_request_for
+from .snmp import OID_ALIAS, OID_IFDESCR, OID_IFHCINOCT, OID_IFHCOUTOCT, OID_IFHIGHSPEED, OID_IFINDISC, OID_IFINERR, OID_IFINNUCAST, OID_IFINOCT, OID_IFINUCAST, OID_IFOUTDISC, OID_IFOUTERR, OID_IFOUTNUCAST, OID_IFOUTOCT, OID_IFOUTUCAST, OID_IFSPEED, OID_IFSTATUS, OID_SYSNAME, OID_UPTIME, SnmpError, UBNT_OID_SYSDESCR, snmp_request_for, traffic_rates
 from .state import MONITOR_WAKE, task_heartbeat
 from .topology import is_in_maintenance, is_parent_down, record_uptime, switch_depth
 
@@ -97,13 +97,18 @@ def check_snmp(sw):
                         descr = f"{descr} ({alias.strip()[:40]})"
                 extra["ports"][n] = (descr, st)
             if want_counters and isinstance(st, int) and st == 1:
-                # HC-счётчики если есть, иначе 32-бит
+                # HC-счётчики если есть, иначе 32-бит. Разрядность сохраняем,
+                # чтобы после обновления не сравнивать накопленный HC с Counter32.
                 in_oct = vals.get(f"{OID_IFHCINOCT}.{n}") if use_hc else None
+                in_bits = 64
                 if not isinstance(in_oct, int):
                     in_oct = vals.get(f"{OID_IFINOCT}.{n}")
+                    in_bits = 32
                 out_oct = vals.get(f"{OID_IFHCOUTOCT}.{n}") if use_hc else None
+                out_bits = 64
                 if not isinstance(out_oct, int):
                     out_oct = vals.get(f"{OID_IFOUTOCT}.{n}")
+                    out_bits = 32
                 speed = vals.get(f"{OID_IFSPEED}.{n}")
                 if use_hc and isinstance(vals.get(f"{OID_IFHIGHSPEED}.{n}"), int):
                     # ifHighSpeed в Mbps → переводим в bps для единообразия
@@ -115,6 +120,8 @@ def check_snmp(sw):
                 extra["counters"][n] = {
                     "in_oct": in_oct if isinstance(in_oct, int) else 0,
                     "out_oct": out_oct if isinstance(out_oct, int) else 0,
+                    "in_oct_bits": in_bits,
+                    "out_oct_bits": out_bits,
                     "in_err": vals.get(f"{OID_IFINERR}.{n}") or 0,
                     "out_err": vals.get(f"{OID_IFOUTERR}.{n}") or 0,
                     "in_disc": vals.get(f"{OID_IFINDISC}.{n}") or 0,
@@ -329,7 +336,8 @@ def apply_port_counters(sw, counters, threshold):
     sid = sw["id"]
     last = {}
     for r in q("SELECT if_index, in_octets, out_octets, in_errors, out_errors, "
-               "in_discards, out_discards, in_packets, out_packets, ts, speed_bps FROM port_counters "
+               "in_discards, out_discards, in_packets, out_packets, ts, speed_bps, "
+               "in_octets_bits, out_octets_bits FROM port_counters "
                "WHERE switch_id=? AND ts = (SELECT MAX(ts) FROM port_counters p2 "
                "WHERE p2.switch_id=? AND p2.if_index=port_counters.if_index)",
                (sid, sid)):
@@ -341,9 +349,11 @@ def apply_port_counters(sw, counters, threshold):
         prev = last.get(ifx)
         q("INSERT OR REPLACE INTO port_counters(switch_id, if_index, ts, "
           "in_octets, out_octets, in_errors, out_errors, in_discards, out_discards, "
-          "in_packets, out_packets, speed_bps) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+          "in_packets, out_packets, speed_bps, in_octets_bits, out_octets_bits) "
+          "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
           (sid, ifx, ts, cur["in_oct"], cur["out_oct"], cur["in_err"], cur["out_err"],
-           cur["in_disc"], cur["out_disc"], cur.get("in_packets"), cur.get("out_packets"), cur["speed"]))
+           cur["in_disc"], cur["out_disc"], cur.get("in_packets"), cur.get("out_packets"),
+           cur["speed"], int(cur.get("in_oct_bits", 32)), int(cur.get("out_oct_bits", 32))))
         if not prev:
             q("DELETE FROM port_counter_state WHERE switch_id=? AND if_index=?", (sid, ifx))
             continue
@@ -353,9 +363,7 @@ def apply_port_counters(sw, counters, threshold):
             dt = 0
         if dt <= 0:
             continue
-        # При сбросе счётчиков отрицательная дельта трактуется как нулевая.
-        d_in = max(0, cur["in_oct"] - prev["in_octets"])
-        d_out = max(0, cur["out_oct"] - prev["out_octets"])
+        # Ошибки и discards обрабатываются независимо от достоверности дельты трафика.
         d_in_err = max(0, cur["in_err"] - prev["in_errors"])
         d_out_err = max(0, cur["out_err"] - prev["out_errors"])
         d_in_disc = max(0, cur["in_disc"] - prev["in_discards"])
@@ -408,10 +416,15 @@ def apply_port_counters(sw, counters, threshold):
           (sid, ifx, error_streak, discard_streak, combined_streak,
            error_notified, discard_notified, combined_notified, ts))
         speed = cur["speed"] or prev["speed_bps"] or 0
-        in_bps = d_in * 8 / dt
-        out_bps = d_out * 8 / dt
+        rates = traffic_rates(
+            cur["in_oct"], prev["in_octets"], cur["out_oct"], prev["out_octets"], dt,
+            speed, cur.get("in_oct_bits", 32), cur.get("out_oct_bits", 32),
+            prev["in_octets_bits"], prev["out_octets_bits"])
+        # Недостоверный интервал сохраняется с нулевым трафиком, но без потери
+        # ошибок/discards; следующий замер начнётся с только что записанного baseline.
+        in_bps, out_bps = rates if rates is not None else (0.0, 0.0)
         record_port_sample(sid, ifx, ts, in_bps, out_bps, errors, discards, speed)
-        load_pct = max(in_bps, out_bps) * 100 / speed if speed > 0 else None
+        load_pct = max(in_bps, out_bps) * 100 / speed if rates is not None and speed > 0 else None
         alert_text = None
         if report_errors or report_discards:
             alert_text = _port_counter_alert(

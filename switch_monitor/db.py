@@ -3,6 +3,7 @@ from datetime import datetime
 from datetime import timedelta
 import sqlite3
 from .config import DB_PATH, DEFAULTS, TS_FMT
+from .snmp import traffic_rates
 
 def q(sql, args=(), one=False):
     c = sqlite3.connect(DB_PATH, timeout=10)
@@ -20,6 +21,7 @@ def q(sql, args=(), one=False):
 
 def init_db():
     c = sqlite3.connect(DB_PATH)
+    c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")      # читатели не блокируют писателей — меньше «database is locked»
     c.executescript("""
     CREATE TABLE IF NOT EXISTS switches(
@@ -116,6 +118,8 @@ def init_db():
         in_discards INTEGER, out_discards INTEGER,
         in_packets INTEGER, out_packets INTEGER,
         speed_bps INTEGER,
+        in_octets_bits INTEGER NOT NULL DEFAULT 32,
+        out_octets_bits INTEGER NOT NULL DEFAULT 32,
         PRIMARY KEY(switch_id, if_index, ts)
     );
     CREATE INDEX IF NOT EXISTS port_counters_sw ON port_counters(switch_id, if_index, ts);
@@ -201,10 +205,17 @@ def init_db():
         if col not in cols:
             c.execute(f"ALTER TABLE switches ADD COLUMN {col} {ddl}")
     # Пакетные счётчики нужны для процента discards; старая история сохраняется с NULL.
+    # Разрядность октетных счётчиков не даёт сравнить старый Counter32 с новым HC Counter64.
     pcols = {r[1] for r in c.execute("PRAGMA table_info(port_counters)")}
-    for col in ("in_packets", "out_packets"):
+    for col, ddl in (("in_packets", "INTEGER"), ("out_packets", "INTEGER"),
+                     ("in_octets_bits", "INTEGER NOT NULL DEFAULT 32"),
+                     ("out_octets_bits", "INTEGER NOT NULL DEFAULT 32")):
         if col not in pcols:
-            c.execute(f"ALTER TABLE port_counters ADD COLUMN {col} INTEGER")
+            c.execute(f"ALTER TABLE port_counters ADD COLUMN {col} {ddl}")
+    # Значения выше 2^32 могли быть записаны только HC-счётчиком, в том числе
+    # промежуточной версией, которая ещё не сохраняла разрядность явно.
+    c.execute("UPDATE port_counters SET in_octets_bits=64 WHERE in_octets>=4294967296")
+    c.execute("UPDATE port_counters SET out_octets_bits=64 WHERE out_octets>=4294967296")
     scols = {r[1] for r in c.execute("PRAGMA table_info(port_counter_state)")}
     for col in ("error_notified", "discard_notified", "combined_notified"):
         if col not in scols:
@@ -212,38 +223,59 @@ def init_db():
     # Переводим уже накопленные сырые счётчики в часовые агрегаты. INSERT OR IGNORE
     # делает миграцию повторяемой и не дублирует данные при следующих запусках.
     cutoff30 = (datetime.now() - timedelta(days=30)).strftime(TS_FMT)
+    raw_rows = c.execute("""
+        SELECT * FROM port_counters WHERE ts>=?
+        ORDER BY switch_id, if_index, ts
+    """, (cutoff30,)).fetchall()
+    hourly, previous = {}, None
+    for row in raw_rows:
+        port = (row["switch_id"], row["if_index"])
+        if previous is not None and port == (previous["switch_id"], previous["if_index"]):
+            dt = (datetime.strptime(row["ts"], TS_FMT) -
+                  datetime.strptime(previous["ts"], TS_FMT)).total_seconds()
+            if dt > 0:
+                speed = row["speed_bps"] or previous["speed_bps"] or 0
+                rates = traffic_rates(
+                    row["in_octets"], previous["in_octets"],
+                    row["out_octets"], previous["out_octets"], dt, speed,
+                    row["in_octets_bits"], row["out_octets_bits"],
+                    previous["in_octets_bits"], previous["out_octets_bits"])
+                in_bps, out_bps = rates if rates is not None else (0.0, 0.0)
+                errors = (max(0, (row["in_errors"] or 0) - (previous["in_errors"] or 0)) +
+                          max(0, (row["out_errors"] or 0) - (previous["out_errors"] or 0)))
+                discards = (max(0, (row["in_discards"] or 0) - (previous["in_discards"] or 0)) +
+                            max(0, (row["out_discards"] or 0) - (previous["out_discards"] or 0)))
+                hour = datetime.strptime(row["ts"], TS_FMT).replace(
+                    minute=0, second=0).strftime(TS_FMT)
+                key = (*port, hour)
+                bucket = hourly.setdefault(key, {
+                    "samples": 0, "in_sum": 0.0, "out_sum": 0.0,
+                    "in_max": 0.0, "out_max": 0.0,
+                    "errors": 0, "discards": 0, "speed": 0,
+                })
+                bucket["samples"] += 1
+                bucket["in_sum"] += in_bps
+                bucket["out_sum"] += out_bps
+                bucket["in_max"] = max(bucket["in_max"], in_bps)
+                bucket["out_max"] = max(bucket["out_max"], out_bps)
+                bucket["errors"] += errors
+                bucket["discards"] += discards
+                bucket["speed"] = max(bucket["speed"], int(speed or 0))
+        previous = row
+    for (switch_id, if_index, hour), bucket in hourly.items():
+        c.execute("""
+            INSERT OR IGNORE INTO port_hourly(
+                switch_id, if_index, hour, samples, in_bps_sum, out_bps_sum,
+                in_bps_max, out_bps_max, errors, discards, speed_bps)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)
+        """, (switch_id, if_index, hour, bucket["samples"], bucket["in_sum"],
+              bucket["out_sum"], bucket["in_max"], bucket["out_max"],
+              bucket["errors"], bucket["discards"], bucket["speed"]))
+    # Удаляем уже накопленные невозможные пики, оставляя ошибки и discards за час.
     c.execute("""
-        WITH raw AS (
-            SELECT switch_id, if_index, ts, in_octets, out_octets, in_errors, out_errors,
-                   in_discards, out_discards, speed_bps,
-                   LAG(ts) OVER w prev_ts,
-                   LAG(in_octets) OVER w prev_in_octets,
-                   LAG(out_octets) OVER w prev_out_octets,
-                   LAG(in_errors) OVER w prev_in_errors,
-                   LAG(out_errors) OVER w prev_out_errors,
-                   LAG(in_discards) OVER w prev_in_discards,
-                   LAG(out_discards) OVER w prev_out_discards
-            FROM port_counters
-            WHERE ts >= ?
-            WINDOW w AS (PARTITION BY switch_id, if_index ORDER BY ts)
-        ), deltas AS (
-            SELECT *, (julianday(ts) - julianday(prev_ts)) * 86400.0 dt FROM raw
-            WHERE prev_ts IS NOT NULL
-        )
-        INSERT OR IGNORE INTO port_hourly(
-            switch_id, if_index, hour, samples, in_bps_sum, out_bps_sum,
-            in_bps_max, out_bps_max, errors, discards, speed_bps)
-        SELECT switch_id, if_index, strftime('%Y-%m-%d %H:00:00', ts), COUNT(*),
-               SUM(MAX(0, in_octets - prev_in_octets) * 8.0 / dt),
-               SUM(MAX(0, out_octets - prev_out_octets) * 8.0 / dt),
-               MAX(MAX(0, in_octets - prev_in_octets) * 8.0 / dt),
-               MAX(MAX(0, out_octets - prev_out_octets) * 8.0 / dt),
-               SUM(MAX(0, in_errors - prev_in_errors) + MAX(0, out_errors - prev_out_errors)),
-               SUM(MAX(0, in_discards - prev_in_discards) + MAX(0, out_discards - prev_out_discards)),
-               MAX(speed_bps)
-        FROM deltas WHERE dt > 0
-        GROUP BY switch_id, if_index, strftime('%Y-%m-%d %H:00:00', ts)
-    """, (cutoff30,))
+        UPDATE port_hourly SET in_bps_sum=0, out_bps_sum=0, in_bps_max=0, out_bps_max=0
+        WHERE speed_bps>0 AND (in_bps_max>speed_bps*1.10 OR out_bps_max>speed_bps*1.10)
+    """)
     c.execute("UPDATE clients SET name='' WHERE name LIKE '%' || char(65533) || '%'")
     c.execute("UPDATE clients SET comment='' WHERE comment LIKE '%' || char(65533) || '%'")
     ccols = {r[1] for r in c.execute("PRAGMA table_info(clients)")}

@@ -14,7 +14,7 @@ from ..db import get_settings, now, q
 from ..extensions import app
 from ..network import OID_IFPHYS, _ip_key, behind_switch, diag_verdict, get_fdb, mt_ports_summary, record_behind, snmp_diag, switch_macs, switch_macs_guess, update_clients
 from ..security import admin_required, auth, role
-from ..snmp import snmp_walk_ifaces
+from ..snmp import snmp_walk_ifaces, traffic_rates
 
 @app.route("/ports/<int:sid>", methods=["GET", "POST"])
 @role("operator", write_only=True)
@@ -211,8 +211,12 @@ def ports_counters(sid):
             "speed": cur["speed_bps"], "ts": cur["ts"], "dt": dt,
         }
         if prev and dt > 0:
-            item["in_bps"] = max(0, cur["in_octets"] - prev["in_octets"]) * 8 / dt
-            item["out_bps"] = max(0, cur["out_octets"] - prev["out_octets"]) * 8 / dt
+            speed = cur["speed_bps"] or prev["speed_bps"] or 0
+            rates = traffic_rates(
+                cur["in_octets"], prev["in_octets"], cur["out_octets"], prev["out_octets"],
+                dt, speed, cur["in_octets_bits"], cur["out_octets_bits"],
+                prev["in_octets_bits"], prev["out_octets_bits"])
+            item["in_bps"], item["out_bps"] = rates if rates is not None else (0.0, 0.0)
             item["d_in_err"] = max(0, cur["in_errors"] - prev["in_errors"])
             item["d_out_err"] = max(0, cur["out_errors"] - prev["out_errors"])
             item["d_in_disc"] = max(0, cur["in_discards"] - prev["in_discards"])

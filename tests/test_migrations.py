@@ -92,7 +92,7 @@ def test_legacy_schema_is_upgraded_and_backfill_does_not_duplicate(isolated_db):
 
     counter_columns = {r[1] for r in q("PRAGMA table_info(port_counters)")}
     state_columns = {r[1] for r in q("PRAGMA table_info(port_counter_state)")}
-    assert {"in_packets", "out_packets"} <= counter_columns
+    assert {"in_packets", "out_packets", "in_octets_bits", "out_octets_bits"} <= counter_columns
     assert {"error_notified", "discard_notified", "combined_notified"} <= state_columns
     switch_columns = {r[1] for r in q("PRAGMA table_info(switches)")}
     assert {
@@ -115,3 +115,29 @@ def test_legacy_schema_is_upgraded_and_backfill_does_not_duplicate(isolated_db):
     assert row["errors"] == 2
     assert row["discards"] == 3
     assert row["speed_bps"] == 1_000_000_000
+
+
+def test_migration_repairs_impossible_peaks_and_hc_transition(isolated_db):
+    init_db()
+    first = datetime.now().replace(microsecond=0) - timedelta(minutes=2)
+    second = first + timedelta(minutes=1)
+    q("INSERT INTO port_counters(switch_id,if_index,ts,in_octets,out_octets,"
+      "in_errors,out_errors,in_discards,out_discards,speed_bps,in_octets_bits,out_octets_bits) "
+      "VALUES(1,8,?,?,?,0,0,0,0,1000000000,32,32)",
+      (first.strftime(TS_FMT), 1_000_000, 2_000_000))
+    q("INSERT INTO port_counters(switch_id,if_index,ts,in_octets,out_octets,"
+      "in_errors,out_errors,in_discards,out_discards,speed_bps,in_octets_bits,out_octets_bits) "
+      "VALUES(1,8,?,?,?,0,0,0,0,1000000000,64,64)",
+      (second.strftime(TS_FMT), 9_000_000_000_000, 8_000_000_000_000))
+    q("INSERT INTO port_hourly(switch_id,if_index,hour,samples,in_bps_sum,out_bps_sum,"
+      "in_bps_max,out_bps_max,errors,discards,speed_bps) VALUES(1,9,?,1,?,?,?,?,7,3,1000000000)",
+      (second.strftime(TS_FMT), 972_000_000_000.0, 0.0, 972_000_000_000.0, 0.0))
+
+    init_db()
+
+    transition = q("SELECT * FROM port_hourly WHERE switch_id=1 AND if_index=8", one=True)
+    assert transition["samples"] == 1
+    assert transition["in_bps_sum"] == transition["out_bps_sum"] == 0
+    repaired = q("SELECT * FROM port_hourly WHERE switch_id=1 AND if_index=9", one=True)
+    assert repaired["in_bps_sum"] == repaired["in_bps_max"] == 0
+    assert repaired["errors"] == 7 and repaired["discards"] == 3

@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import math
 from .config import TS_FMT
 from .db import get_settings, q
+from .snmp import traffic_rates
 
 PERIODS = {
     "24h": {"seconds": 86400, "label": "24 часа", "max_points": 120},
@@ -119,8 +120,12 @@ def _raw_samples(switch_id, if_index, start, end):
         if prev is not None:
             dt = (_dt(row["ts"]) - _dt(prev["ts"])).total_seconds()
             if dt > 0:
-                in_bps = max(0, row["in_octets"] - prev["in_octets"]) * 8.0 / dt
-                out_bps = max(0, row["out_octets"] - prev["out_octets"]) * 8.0 / dt
+                speed = row["speed_bps"] or prev["speed_bps"] or 0
+                rates = traffic_rates(
+                    row["in_octets"], prev["in_octets"], row["out_octets"], prev["out_octets"],
+                    dt, speed, row["in_octets_bits"], row["out_octets_bits"],
+                    prev["in_octets_bits"], prev["out_octets_bits"])
+                in_bps, out_bps = rates if rates is not None else (0.0, 0.0)
                 errors = (max(0, row["in_errors"] - prev["in_errors"]) +
                           max(0, row["out_errors"] - prev["out_errors"]))
                 discards = (max(0, row["in_discards"] - prev["in_discards"]) +
@@ -128,7 +133,7 @@ def _raw_samples(switch_id, if_index, start, end):
                 samples.append({"ts": row["ts"], "weight": 1, "in_sum": in_bps,
                                 "out_sum": out_bps, "in_peak": in_bps, "out_peak": out_bps,
                                 "errors": errors, "discards": discards,
-                                "speed": row["speed_bps"] or prev["speed_bps"] or 0})
+                                "speed": speed})
         prev = row
     return samples
 
@@ -136,11 +141,19 @@ def _raw_samples(switch_id, if_index, start, end):
 def _hourly_samples(switch_id, if_index, start, end):
     rows = q("SELECT * FROM port_hourly WHERE switch_id=? AND if_index=? AND hour>=? AND hour<=? "
              "ORDER BY hour", (switch_id, if_index, _ts(start), _ts(end)))
-    return [{"ts": _ts(_dt(r["hour"]) + timedelta(hours=1)), "weight": r["samples"],
-             "in_sum": r["in_bps_sum"], "out_sum": r["out_bps_sum"],
-             "in_peak": r["in_bps_max"], "out_peak": r["out_bps_max"],
-             "errors": r["errors"], "discards": r["discards"], "speed": r["speed_bps"]}
-            for r in rows]
+    samples = []
+    for r in rows:
+        speed = int(r["speed_bps"] or 0)
+        invalid = speed > 0 and max(r["in_bps_max"], r["out_bps_max"]) > speed * 1.10
+        samples.append({
+            "ts": _ts(_dt(r["hour"]) + timedelta(hours=1)), "weight": r["samples"],
+            "in_sum": 0.0 if invalid else r["in_bps_sum"],
+            "out_sum": 0.0 if invalid else r["out_bps_sum"],
+            "in_peak": 0.0 if invalid else r["in_bps_max"],
+            "out_peak": 0.0 if invalid else r["out_bps_max"],
+            "errors": r["errors"], "discards": r["discards"], "speed": speed,
+        })
+    return samples
 
 
 def port_series(switch_id, if_index, period="24h", end=None):
