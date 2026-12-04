@@ -128,6 +128,22 @@ def test_query_filters_unknown_device_severity_protocol_text_and_pagination(swit
     assert invalid["period"] == "24h"
 
 
+def test_first_notification_is_not_suppressed_below_dedup_window(
+        switch_factory, monkeypatch):
+    """monotonic() может быть меньше 300 сразу после загрузки хоста."""
+    sw = switch_factory(name="Early boot", ip="192.0.2.49")
+    record = service.parse_syslog(
+        b"<11>Oct 11 22:14:15 host daemon: early boot failure", sw["ip"])
+    sent = []
+    monkeypatch.setattr(service.time, "monotonic", lambda: 100.0)
+
+    assert service.ingest_messages(
+        [record], _settings(syslog_notify=1, syslog_notify_level=4),
+        sent.append) == 1
+    assert len(sent) == 1
+    assert "early boot failure" in sent[0]
+
+
 def test_notifications_follow_threshold_known_only_dedup_and_rate_limit(switch_factory):
     sw = switch_factory(name="Notify switch", ip="192.0.2.50")
     first = service.parse_syslog(b"<11>Oct 11 22:14:15 host daemon: link failure", sw["ip"])

@@ -307,7 +307,9 @@ def dispatch_notifications(records, settings=None, notify_func=notify):
                 record["switch_id"], record["source_ip"], record["app_name"],
                 record["severity"], record["message"][:500],
             )
-            if _NOTIFY_DEDUP.get(signature, 0) > current - SYSLOG_NOTIFY_DEDUP_SEC:
+            last_notification = _NOTIFY_DEDUP.get(signature)
+            if (last_notification is not None
+                    and last_notification > current - SYSLOG_NOTIFY_DEDUP_SEC):
                 suppressed += 1
                 continue
             if len(_NOTIFY_TIMES) >= per_minute:
