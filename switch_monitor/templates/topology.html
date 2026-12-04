@@ -1,9 +1,134 @@
-{% extends "base.html" %}{% block head %}<link rel="stylesheet" href="{{ url_for('static',filename='topology.css') }}">{% endblock %}{% block body %}
-<div class="topology-head"><div><div class="eyebrow">Связи и соседи</div><h1>Топология сети</h1><p>LLDP/CDP подтверждают соседство, MAC-таблицы предлагают кандидатов, а ручные связи заполняют пробелы устройств с ограниченным SNMP. Нажмите на узел или линию, чтобы увидеть порты и доказательства.</p></div><div class="topology-actions"><button id="layoutBtn" type="button">{{ icon('topology') }}Автораскладка</button>{% if can_operator %}<button id="discoverBtn" class="primary" type="button">{{ icon('refresh') }}Обнаружить связи</button>{% endif %}<small id="topologyRefresh" class="topology-refresh">Обновление каждые 15 с</small></div></div>
-<div class="topology-metrics" aria-label="Сводка топологии"><div class="topology-metric"><span>Устройства</span><strong id="metricDevices">—</strong></div><div class="topology-metric bad"><span>Недоступны</span><strong id="metricDown">—</strong></div><div class="topology-metric"><span>Подтверждено</span><strong id="metricConfirmed">—</strong></div><div class="topology-metric warn"><span>Кандидаты MAC</span><strong id="metricCandidates">—</strong></div><div class="topology-metric warn"><span>Неизвестные</span><strong id="metricUnknown">—</strong></div><div class="topology-metric warn"><span>Возможные петли</span><strong id="metricLoops">—</strong></div></div>
-<div class="topology-workspace"><section class="card topology-map-card" aria-label="Интерактивная карта сети"><div class="topology-map-toolbar"><div class="topology-filters" role="group" aria-label="Фильтр карты"><button class="topology-filter on" data-filter="all" type="button">Все</button><button class="topology-filter" data-filter="issues" type="button">Проблемы</button><button class="topology-filter" data-filter="candidates" type="button">Кандидаты</button></div><div class="topology-map-tools"><button id="zoomOut" type="button" aria-label="Уменьшить карту">−</button><button id="zoomIn" type="button" aria-label="Увеличить карту">+</button><button id="zoomFit" type="button" aria-label="Масштаб 100 процентов">1:1</button></div></div><div id="topologyCanvas" class="topology-canvas"><svg id="topologySvg" viewBox="0 0 1000 620" role="group" aria-label="Устройства и линии связи"></svg></div><div class="topology-map-foot"><div class="topology-legend"><span><i class="legend-stroke"></i>LLDP/CDP</span><span><i class="legend-stroke candidate"></i>MAC-кандидат</span><span><i class="legend-stroke manual"></i>Вручную</span><span><i class="legend-stroke unknown"></i>Неизвестный</span></div><span>Перетаскивайте узлы; Enter открывает детали</span></div></section><aside id="topologyInspector" class="card topology-inspector" aria-live="polite"><div class="inspector-kind">Просмотр</div><h2>Выберите элемент карты</h2><p class="muted">Здесь появятся доступность, инциденты, нагрузка, порты и источник связи.</p></aside></div>
-{% if can_operator %}<details class="card manual-link-panel" id="manualLinkPanel"><summary>{{ icon('plus') }}Добавить или подтвердить связь вручную</summary><form id="manualLinkForm"><div class="manual-link-grid">{% for prefix,title in [('a','Первое устройство'),('b','Второе устройство')] %}<fieldset class="manual-link-endpoint"><h3>{{ title }}</h3><label for="{{ prefix }}Switch">Устройство</label><select id="{{ prefix }}Switch" name="{{ prefix }}_switch_id" required><option value="">Выберите…</option>{% for node in initial.nodes %}<option value="{{ node.id }}">{{ node.name }} · {{ node.ip }}</option>{% endfor %}</select><label for="{{ prefix }}If">ifIndex <span class="muted">(0, если неизвестен)</span></label><input id="{{ prefix }}If" name="{{ prefix }}_if_index" type="number" min="0" max="2147483647" value="0" inputmode="numeric"><label for="{{ prefix }}Port">Подпись порта</label><input id="{{ prefix }}Port" name="{{ prefix }}_port" maxlength="160" placeholder="Например, Gi1/0/24 или Аплинк"></fieldset>{% endfor %}</div><div class="manual-link-form-footer"><button class="primary" type="submit">{{ icon('save') }}Сохранить связь</button><small>Если ifIndex не отдаётся SNMP, оставьте 0 и обязательно задайте понятную подпись порта. Ручная связь сразу считается подтверждённой.</small></div></form></details>{% endif %}
-<div class="topology-details-grid"><section class="card topology-table-card"><div class="topology-section-head"><h2>Связи и доказательства</h2><p>Повторный опрос обновляет время наблюдения, но не отменяет ручное подтверждение.</p></div><div class="scroll"><table><thead><tr><th>Связь</th><th>Источник</th><th>Последнее наблюдение</th>{% if can_operator %}<th></th>{% endif %}</tr></thead><tbody id="topologyLinksBody"></tbody></table></div></section><section class="card topology-table-card"><div class="topology-section-head"><h2>Соседи, включая неизвестные</h2><p>Неизвестный LLDP/CDP-сосед не сопоставлен ни имени/IP, ни собственному MAC добавленного устройства.</p></div><div class="scroll"><table><thead><tr><th>Сосед</th><th>Где обнаружен</th><th>Протокол</th></tr></thead><tbody id="topologyNeighborsBody"></tbody></table></div></section></div>
-<div id="topologyToast" class="topology-toast" role="status" aria-live="polite"></div><noscript><div class="flash">Для интерактивной карты нужен JavaScript. Данные и действия доступны через аутентифицированный /api/topology.</div></noscript>
-<script>window.TOPOLOGY_CONFIG={initial:{{ initial|tojson }},api:{{ url_for('api_topology')|tojson }},discover:{{ url_for('api_topology_discover')|tojson }},addLink:{{ url_for('api_topology_link_add')|tojson }},positions:{{ url_for('api_topology_positions')|tojson }},confirmBase:{{ url_for('api_topology_link_confirm',link_id=0)|tojson|replace('0/confirm','ID/confirm') }},deleteBase:{{ url_for('api_topology_link_delete',link_id=0)|tojson|replace('0/delete','ID/delete') }},canOperator:{{ 'true' if can_operator else 'false' }}};</script><script src="{{ url_for('static',filename='topology.js') }}"></script>
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="{{ url_for('static',filename='topology.css') }}">{% endblock %}
+{% block body %}
+<div class="topology-head">
+  <div>
+    <div class="eyebrow">Связи и соседи</div>
+    <h1>Топология сети</h1>
+    <p>LLDP/CDP подтверждают соседство, MAC-таблицы предлагают кандидатов, а ручные связи заполняют пробелы устройств с ограниченным SNMP. Выберите только нужные устройства, разверните карту и нажмите на узел или линию для просмотра доказательств.</p>
+  </div>
+  <div class="topology-actions">
+    <button id="layoutBtn" type="button">{{ icon('topology') }}Автораскладка</button>
+    {% if can_operator %}<button id="discoverBtn" class="primary" type="button">{{ icon('refresh') }}Обнаружить связи</button>{% endif %}
+    <small id="topologyRefresh" class="topology-refresh">Обновление каждые 15 с</small>
+  </div>
+</div>
+
+<div class="topology-metrics" aria-label="Сводка топологии">
+  <div class="topology-metric"><span>Устройства</span><strong id="metricDevices">—</strong></div>
+  <div class="topology-metric bad"><span>Недоступны</span><strong id="metricDown">—</strong></div>
+  <div class="topology-metric"><span>Подтверждено</span><strong id="metricConfirmed">—</strong></div>
+  <div class="topology-metric warn"><span>Кандидаты MAC</span><strong id="metricCandidates">—</strong></div>
+  <div class="topology-metric warn"><span>Неизвестные</span><strong id="metricUnknown">—</strong></div>
+  <div class="topology-metric warn"><span>Возможные петли</span><strong id="metricLoops">—</strong></div>
+</div>
+
+<details class="card topology-device-panel" id="devicePanel">
+  <summary><span>Устройства на карте</span><strong id="deviceSelectionSummary">Все</strong></summary>
+  <div class="topology-device-content">
+    <p>Отметьте устройства, которые нужно добавить на карту. Набор сохраняется в этом браузере; при ручном обнаружении опрашиваются только показанные устройства.</p>
+    <div class="topology-device-actions">
+      <input id="deviceSearch" type="search" maxlength="120" placeholder="Имя или IP" aria-label="Поиск устройства для карты">
+      <button id="devicesAll" type="button">Выбрать все</button>
+      <button id="devicesNone" type="button">Очистить</button>
+      <button id="devicesApply" class="primary" type="button">Показать выбранные</button>
+    </div>
+    <div id="deviceList" class="topology-device-list" aria-label="Устройства для отображения"></div>
+  </div>
+</details>
+
+<details class="card topology-discovery-panel" id="discoveryPanel">
+  <summary><span>Диагностика автообнаружения</span><strong id="discoverySummary">Опрос ещё не запускался</strong></summary>
+  <div id="discoveryBody" class="topology-discovery-body"></div>
+</details>
+
+<div class="topology-workspace" id="topologyWorkspace">
+  <section class="card topology-map-card" aria-label="Интерактивная карта сети">
+    <div class="topology-map-toolbar">
+      <div class="topology-filters" role="group" aria-label="Фильтр карты">
+        <button class="topology-filter on" data-filter="all" type="button">Все</button>
+        <button class="topology-filter" data-filter="issues" type="button">Проблемы</button>
+        <button class="topology-filter" data-filter="candidates" type="button">Кандидаты</button>
+      </div>
+      <div class="topology-map-tools">
+        <button id="zoomOut" type="button" aria-label="Уменьшить карту">−</button>
+        <button id="zoomIn" type="button" aria-label="Увеличить карту">+</button>
+        <button id="zoomFit" type="button" aria-label="Восстановить масштаб 100 процентов">100%</button>
+        <button id="fullscreenBtn" class="topology-expand" type="button">Развернуть</button>
+      </div>
+    </div>
+    <div id="topologyCanvas" class="topology-canvas">
+      <svg id="topologySvg" viewBox="0 0 1200 900" role="group" aria-label="Устройства и линии связи"></svg>
+    </div>
+    <div class="topology-map-foot">
+      <div class="topology-legend">
+        <span><i class="legend-stroke"></i>LLDP/CDP</span>
+        <span><i class="legend-stroke candidate"></i>MAC-кандидат</span>
+        <span><i class="legend-stroke manual"></i>Вручную</span>
+        <span><i class="legend-stroke unknown"></i>Неизвестный</span>
+      </div>
+      <span>Перетаскивайте узлы; Enter открывает детали</span>
+    </div>
+  </section>
+  <aside id="topologyInspector" class="card topology-inspector" aria-live="polite">
+    <div class="inspector-kind">Просмотр</div>
+    <h2>Выберите элемент карты</h2>
+    <p class="muted">Здесь появятся доступность, инциденты, нагрузка, порты и источник связи.</p>
+  </aside>
+  <div id="topologyToast" class="topology-toast" role="status" aria-live="polite"></div>
+</div>
+
+{% if can_operator %}
+<details class="card manual-link-panel" id="manualLinkPanel">
+  <summary>{{ icon('plus') }}Добавить или подтвердить связь вручную</summary>
+  <form id="manualLinkForm">
+    <div class="manual-link-grid">
+      {% for prefix,title in [('a','Первое устройство'),('b','Второе устройство')] %}
+      <fieldset class="manual-link-endpoint">
+        <h3>{{ title }}</h3>
+        <label for="{{ prefix }}Switch">Устройство</label>
+        <select id="{{ prefix }}Switch" name="{{ prefix }}_switch_id" required>
+          <option value="">Выберите…</option>
+          {% for node in initial.nodes %}<option value="{{ node.id }}">{{ node.name }} · {{ node.ip }}</option>{% endfor %}
+        </select>
+        <label for="{{ prefix }}If">ifIndex <span class="muted">(0, если неизвестен)</span></label>
+        <input id="{{ prefix }}If" name="{{ prefix }}_if_index" type="number" min="0" max="2147483647" value="0" inputmode="numeric">
+        <label for="{{ prefix }}Port">Подпись порта</label>
+        <input id="{{ prefix }}Port" name="{{ prefix }}_port" maxlength="160" placeholder="Например, Gi1/0/24 или Аплинк">
+      </fieldset>
+      {% endfor %}
+    </div>
+    <div class="manual-link-form-footer">
+      <button class="primary" type="submit">{{ icon('save') }}Сохранить связь</button>
+      <small>Если ifIndex не отдаётся SNMP, оставьте 0 и обязательно задайте понятную подпись порта. Ручная связь сразу считается подтверждённой.</small>
+    </div>
+  </form>
+</details>
+{% endif %}
+
+<div class="topology-details-grid">
+  <section class="card topology-table-card">
+    <div class="topology-section-head"><h2>Связи и доказательства</h2><p>Повторный опрос обновляет время наблюдения, но не отменяет ручное подтверждение.</p></div>
+    <div class="scroll"><table><thead><tr><th>Связь</th><th>Источник</th><th>Последнее наблюдение</th>{% if can_operator %}<th></th>{% endif %}</tr></thead><tbody id="topologyLinksBody"></tbody></table></div>
+  </section>
+  <section class="card topology-table-card">
+    <div class="topology-section-head"><h2>Соседи, включая неизвестные</h2><p>Неизвестный LLDP/CDP-сосед не сопоставлен ни имени/IP, ни собственным MAC добавленного устройства.</p></div>
+    <div class="scroll"><table><thead><tr><th>Сосед</th><th>Где обнаружен</th><th>Протокол</th></tr></thead><tbody id="topologyNeighborsBody"></tbody></table></div>
+  </section>
+</div>
+
+<noscript><div class="flash">Для интерактивной карты нужен JavaScript. Данные и действия доступны через аутентифицированный /api/topology.</div></noscript>
+<script>
+window.TOPOLOGY_CONFIG={
+  initial:{{ initial|tojson }},
+  api:{{ url_for('api_topology')|tojson }},
+  discover:{{ url_for('api_topology_discover')|tojson }},
+  addLink:{{ url_for('api_topology_link_add')|tojson }},
+  positions:{{ url_for('api_topology_positions')|tojson }},
+  confirmBase:{{ url_for('api_topology_link_confirm',link_id=0)|tojson|replace('0/confirm','ID/confirm') }},
+  deleteBase:{{ url_for('api_topology_link_delete',link_id=0)|tojson|replace('0/delete','ID/delete') }},
+  canOperator:{{ 'true' if can_operator else 'false' }}
+};
+</script>
+<script src="{{ url_for('static',filename='topology.js') }}"></script>
 {% endblock %}

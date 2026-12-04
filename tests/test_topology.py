@@ -1,6 +1,7 @@
 """Физическая топология: parsers, инференс, persistence, RBAC и HA."""
 import base64
 from datetime import datetime
+import time
 
 import pytest
 
@@ -108,6 +109,55 @@ def test_discovery_persists_known_and_unknown_lldp_neighbors(switch_factory, mon
     assert q("SELECT COUNT(*) n FROM topology_links", one=True)["n"] == 1
 
 
+def test_discovery_refreshes_mac_cache_tuple_and_resolves_fqdn(switch_factory, monkeypatch):
+    from switch_monitor import network
+
+    first = switch_factory(name="Core", ip="192.0.2.1", status="up")
+    second = switch_factory(name="Access", ip="192.0.2.2", status="up")
+    identities = {
+        first["id"]: {"AA:BB:CC:DD:EE:01"},
+        second["id"]: {"AA:BB:CC:DD:EE:02"},
+    }
+    # Реальный network.SW_MACS хранит (timestamp, set), а не set напрямую.
+    network.SW_MACS[first["id"]] = (time.time(), set(identities[first["id"]]))
+    network.FDB_CACHE[first["id"]] = (time.time(), _fdb(24, "AA:BB:CC:DD:EE:02"))
+    network.FDB_CACHE[second["id"]] = (time.time(), _fdb(8, "AA:BB:CC:DD:EE:01"))
+    monkeypatch.setattr(topology_map, "switch_macs", lambda sw: identities.get(sw["id"], set()))
+
+    def walk(sw, bases, **kwargs):
+        if bases == [topology_map.LLDP_REMOTE] and sw["id"] == first["id"]:
+            return {"5.1.24.1": [SnmpStr("chassis-text")],
+                    "7.1.24.1": [SnmpStr("Port 8")],
+                    "9.1.24.1": [SnmpStr("Access.example.test")]}, False
+        return {}, False
+
+    monkeypatch.setattr(topology_map, "snmp_walk_cols_for", walk)
+    status = topology_map.discover_topology([first["id"], second["id"]])
+    assert status["devices"] == 2 and status["fdb_cached"] == 2
+    assert status["last_error"] == ""
+    assert {r["source"] for r in q("SELECT source FROM topology_links")} == {"lldp", "mac"}
+    assert q("SELECT remote_switch_id FROM topology_neighbors", one=True)[0] == second["id"]
+    detail = next(item for item in status["details"] if item["switch_id"] == first["id"])
+    assert detail["macs"] == 1 and detail["resolved"] == 1
+
+
+def test_discovery_can_scan_only_selected_devices(switch_factory, monkeypatch):
+    first = switch_factory(name="Selected", ip="192.0.2.1", status="up")
+    switch_factory(name="Not selected", ip="192.0.2.2", status="up")
+    scanned = []
+
+    def walk(sw, bases, **kwargs):
+        if sw["id"] not in scanned:
+            scanned.append(sw["id"])
+        return {}, False
+
+    monkeypatch.setattr(topology_map, "snmp_walk_cols_for", walk)
+    status = topology_map.discover_topology([first["id"]])
+    assert status["devices"] == 1 and status["skipped"] == 0
+    assert scanned == [first["id"]]
+    assert [item["switch_id"] for item in status["details"]] == [first["id"]]
+
+
 def test_manual_link_survives_automatic_discovery(switch_factory, monkeypatch):
     first = switch_factory(name="Core", ip="192.0.2.1")
     second = switch_factory(name="Access", ip="192.0.2.2")
@@ -139,7 +189,7 @@ def test_manual_validation_confirmation_positions_and_delete(switch_factory):
     link_id = topology_map.add_manual_link(first["id"], 0, "Uplink", second["id"], 8, "", "tester")
     assert topology_map.save_positions([{"switch_id": first["id"], "x": 100, "y": 200}]) == 1
     with pytest.raises(ValueError, match="Координаты"):
-        topology_map.save_positions([{"switch_id": first["id"], "x": 1001, "y": 200}])
+        topology_map.save_positions([{"switch_id": first["id"], "x": 1201, "y": 200}])
     assert topology_map.delete_manual_link(link_id) is True
     assert topology_map.delete_manual_link(link_id) is None
 
@@ -181,6 +231,19 @@ def test_topology_api_rbac_audit_and_standby(client, auth_headers, switch_factor
     link_id = created.get_json()["link_id"]
     assert q("SELECT action FROM audit_log ORDER BY id DESC", one=True)["action"] == "topology.link.save"
     assert client.post(f"/api/topology/links/{link_id}/delete", headers=auth_headers).status_code == 200
+
+    monkeypatch.setattr(topology_map, "snmp_walk_cols_for", lambda *args, **kwargs: ({}, False))
+    assert client.post("/api/topology/discover", headers=auth_headers,
+                       json={"switch_ids": []}).status_code == 400
+    started = client.post("/api/topology/discover", headers=auth_headers,
+                          json={"switch_ids": [first["id"]]})
+    assert started.status_code == 202 and started.get_json()["started"] is True
+    deadline = time.time() + 5
+    while topology_map.discovery_status()["running"] and time.time() < deadline:
+        time.sleep(0.01)
+    finished = topology_map.discovery_status()
+    assert not finished["running"] and finished["devices"] == 1
+    assert finished["details"][0]["switch_id"] == first["id"]
 
     monkeypatch.setattr(cluster, "CLUSTER_ENABLED", True)
     monkeypatch.setattr(cluster, "cluster_am_i_primary", lambda: False)

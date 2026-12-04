@@ -34,9 +34,12 @@ def api_topology():
 @app.route("/api/topology/discover", methods=["POST"])
 @operator_required
 def api_topology_discover():
+    payload = _payload()
     try:
-        status = data.discover_topology()
-        return jsonify(ok=True, discovery=status)
+        status = data.start_discovery(payload.get("switch_ids"))
+        return jsonify(ok=True, started=True, discovery=status), 202
+    except ValueError as exc:
+        return jsonify(ok=False, err=str(exc)), 400
     except RuntimeError as exc:
         return jsonify(ok=False, err=str(exc)), 409
 

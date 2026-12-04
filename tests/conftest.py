@@ -40,9 +40,11 @@ def isolated_db(tmp_path, monkeypatch):
     network.FDB_CACHE.clear()
     network.SW_MACS.clear()
     network.FDB_SKIP.clear()
+    monkeypatch.setattr(topology_map, "switch_macs", lambda sw: set())
     monkeypatch.setattr(topology_map, "_DISCOVERY", {
         "running": False, "last_run": "", "last_error": "", "duration_ms": 0,
         "neighbors": 0, "links": 0, "unknown": 0, "devices": 0,
+        "errors": 0, "skipped": 0, "fdb_cached": 0, "details": [],
     })
     db.init_db()
     app.config.update(TESTING=True)

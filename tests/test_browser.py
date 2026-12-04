@@ -476,6 +476,27 @@ def test_topology_map_interactions_manual_confirmation_and_responsive_layout(
         assert page.locator("#metricCandidates").inner_text() == "1"
         assert page.locator("#metricUnknown").inner_text() == "1"
         assert page.evaluate("document.documentElement.scrollWidth") == width
+        assert page.locator("#topologyCanvas").bounding_box()["height"] >= 480
+
+        # Выборочный набор сохраняется в браузере и управляет видимыми узлами.
+        page.locator("#devicePanel > summary").click()
+        page.locator("#deviceSearch").fill("Browser Core")
+        page.locator("#devicesNone").click()
+        page.locator(f'[data-device-check][value="{first["id"]}"]').check()
+        page.locator("#devicesApply").click()
+        assert page.locator(".topology-node").count() == 1
+        assert page.locator(".topology-edge").count() == 0
+        assert page.locator("#deviceSelectionSummary").inner_text() == "1 из 2"
+        page.locator("#devicePanel > summary").click()
+        page.locator("#devicesAll").click()
+        page.locator("#devicesApply").click()
+        assert page.locator(".topology-node").count() == 3
+
+        page.locator("#fullscreenBtn").click()
+        page.wait_for_function("document.fullscreenElement || document.querySelector('#topologyWorkspace').classList.contains('is-expanded')")
+        assert page.locator("#fullscreenBtn").inner_text() == "Свернуть"
+        page.locator("#fullscreenBtn").click()
+        page.wait_for_function("!document.fullscreenElement && !document.querySelector('#topologyWorkspace').classList.contains('is-expanded')")
 
         page.locator(f'[data-node="s:{first["id"]}"]').click()
         assert "Browser Core" in page.locator("#topologyInspector").inner_text()
@@ -512,11 +533,48 @@ def test_topology_map_interactions_manual_confirmation_and_responsive_layout(
         with page.expect_response(lambda response: response.url.endswith("/api/topology/discover")):
             page.locator("#discoverBtn").click()
         page.wait_for_function("!document.querySelector('#discoverBtn').disabled")
+        assert "Устройств: 2" in page.locator("#discoverySummary").inner_text()
+        assert page.locator("#discoveryPanel").evaluate("element => element.classList.contains('failed')") is False
         assert page.evaluate("document.documentElement.scrollWidth") == width
         assert errors == []
         if width == 1280:
             # Начальные данные пришли в HTML; следующий запрос — настоящий цикл 15 секунд.
             page.wait_for_timeout(15800)
             assert len(api_requests) >= 1
+    finally:
+        context.close()
+
+
+def test_topology_dense_grid_has_no_node_overlaps(browser, live_server, switch_factory):
+    for index in range(40):
+        switch_factory(name=f"Dense switch {index + 1:02d}",
+                       ip=f"192.0.2.{index + 1}", status="up")
+    context = browser.new_context(viewport={"width": 1440, "height": 1000})
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        page.goto(f"{live_server}/login")
+        page.get_by_label("Логин").fill("tester")
+        page.get_by_label("Пароль", exact=True).fill("test-password")
+        page.get_by_role("button", name="Войти").click()
+        page.wait_for_load_state("networkidle")
+        page.goto(f"{live_server}/topology", wait_until="networkidle")
+        assert page.locator(".topology-node").count() == 40
+        overlaps = page.locator(".topology-node .node-box").evaluate_all("""rects => {
+            const boxes = rects.map(rect => {
+                const b = rect.getBoundingClientRect();
+                return {left:b.left,right:b.right,top:b.top,bottom:b.bottom};
+            });
+            let count = 0;
+            for (let i=0;i<boxes.length;i++) for (let j=i+1;j<boxes.length;j++) {
+                if (Math.min(boxes[i].right,boxes[j].right)-Math.max(boxes[i].left,boxes[j].left)>1 &&
+                    Math.min(boxes[i].bottom,boxes[j].bottom)-Math.max(boxes[i].top,boxes[j].top)>1) count++;
+            }
+            return count;
+        }""")
+        assert overlaps == 0
+        assert page.evaluate("document.documentElement.scrollWidth") == 1440
+        assert errors == []
     finally:
         context.close()
