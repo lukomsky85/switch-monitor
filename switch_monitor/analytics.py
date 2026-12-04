@@ -50,6 +50,35 @@ def record_port_sample(switch_id, if_index, ts, in_bps, out_bps,
           float(in_bps), float(out_bps), int(errors), int(discards), int(speed_bps or 0)))
 
 
+def record_port_samples(samples, connection):
+    """Пакетная версия для цикла опроса; транзакцией управляет вызывающий код."""
+    values = []
+    for sample in samples:
+        hour = _dt(sample["ts"]).replace(minute=0, second=0).strftime(TS_FMT)
+        values.append((
+            int(sample["switch_id"]), int(sample["if_index"]), hour,
+            float(sample["in_bps"]), float(sample["out_bps"]),
+            float(sample["in_bps"]), float(sample["out_bps"]),
+            int(sample["errors"]), int(sample["discards"]), int(sample["speed_bps"] or 0),
+        ))
+    if not values:
+        return
+    connection.executemany("""
+        INSERT INTO port_hourly(switch_id, if_index, hour, samples,
+            in_bps_sum, out_bps_sum, in_bps_max, out_bps_max, errors, discards, speed_bps)
+        VALUES(?,?,?,1,?,?,?,?,?,?,?)
+        ON CONFLICT(switch_id, if_index, hour) DO UPDATE SET
+            samples=samples+1,
+            in_bps_sum=in_bps_sum+excluded.in_bps_sum,
+            out_bps_sum=out_bps_sum+excluded.out_bps_sum,
+            in_bps_max=MAX(in_bps_max, excluded.in_bps_max),
+            out_bps_max=MAX(out_bps_max, excluded.out_bps_max),
+            errors=errors+excluded.errors,
+            discards=discards+excluded.discards,
+            speed_bps=excluded.speed_bps
+    """, values)
+
+
 def record_port_link(switch_id, if_index, descr, state, speed_bps, ts):
     """Пишет начальное состояние и только реальные изменения link/speed."""
     if state not in ("up", "down"):
@@ -231,26 +260,43 @@ def duration_text(seconds):
 
 
 def downtime_ranking(period="24h", end=None, limit=10):
-    """Считает длительность состояния down только внутри наблюдаемых интервалов."""
+    """Считает длительность состояния down только внутри наблюдаемых интервалов.
+
+    Все точки и состояния перед периодом читаются тремя запросами независимо от
+    числа устройств; дальше интервалы обрабатываются в памяти по каждому свичу.
+    """
     period, start, end = period_range(period, end)
     try:
         resolution = max(1, int(get_settings().get("uptime_resolution", "5") or 5))
     except (TypeError, ValueError):
         resolution = 5
     coverage_cap = timedelta(minutes=resolution * 2)
+    switches = q("SELECT id, name, ip, status FROM switches ORDER BY name")
+    before_rows = q("""
+        SELECT switch_id, ts, ok FROM (
+            SELECT switch_id, ts, ok,
+                   ROW_NUMBER() OVER(PARTITION BY switch_id ORDER BY ts DESC) rn
+            FROM uptime_log WHERE ts<=?
+        ) WHERE rn=1
+    """, (_ts(start),))
+    before_by_switch = {int(r["switch_id"]): r for r in before_rows}
+    rows_by_switch = {}
+    for row in q("SELECT switch_id, ts, ok FROM uptime_log WHERE ts>? AND ts<=? "
+                 "ORDER BY switch_id, ts", (_ts(start), _ts(end))):
+        rows_by_switch.setdefault(int(row["switch_id"]), []).append(row)
+
     result = []
-    for sw in q("SELECT id, name, ip, status FROM switches ORDER BY name"):
-        before = q("SELECT ts, ok FROM uptime_log WHERE switch_id=? AND ts<=? "
-                   "ORDER BY ts DESC LIMIT 1", (sw["id"], _ts(start)), one=True)
-        rows = q("SELECT ts, ok FROM uptime_log WHERE switch_id=? AND ts>? AND ts<=? "
-                 "ORDER BY ts", (sw["id"], _ts(start), _ts(end)))
+    for sw in switches:
+        sid = int(sw["id"])
+        rows = rows_by_switch.get(sid, [])
         if not rows:
             continue
+        before = before_by_switch.get(sid)
         # Состояние до начала периода можно переносить вперёд не дальше обычного
         # интервала наблюдения: старая точка не доказывает, что устройство всё ещё down.
         if before and start - _dt(before["ts"]) > coverage_cap:
             before = None
-        points = ([before] if before else []) + list(rows)
+        points = ([before] if before else []) + rows
         observed = downtime = 0.0
         outages = 0
         for idx, point in enumerate(points):

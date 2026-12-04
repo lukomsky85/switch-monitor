@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from . import cluster as cluster_service
-from .analytics import record_port_link, record_port_sample
+from .analytics import record_port_link, record_port_samples
 from .backups import _format_bytes, create_backup
 from .cluster import cluster_am_i_primary
 from .config import CLUSTER_ENABLED, DB_MAINTENANCE_INTERVAL, DB_PATH, EVENTS_KEEP_DAYS, FLAP_N, HIST_KEEP_DAYS, IS_WIN, MAX_WATCH_PORTS, MONITOR_STALE_AFTER, TS_FMT
@@ -325,7 +325,7 @@ def _port_counter_alert(descr, ifx, label, dt, d_in_err, d_out_err, d_in_disc, d
 
 
 def apply_port_counters(sw, counters, threshold):
-    """Пишет метрики и уведомляет один раз после подтверждения серии превышений."""
+    """Пакетно пишет метрики, затем обновляет инциденты и отправляет уведомления."""
     s = get_settings()
     err_thr = max(1, int(s.get("port_err_threshold", "10") or 10))
     disc_thr = max(0, int(s.get("port_discard_threshold", "10") or 0))
@@ -344,18 +344,24 @@ def apply_port_counters(sw, counters, threshold):
         last[int(r["if_index"])] = r
     states = {int(r["if_index"]): r for r in q(
         "SELECT * FROM port_counter_state WHERE switch_id=?", (sid,))}
+    open_incidents = {(int(r["if_index"]), r["kind"]) for r in q(
+        "SELECT if_index, kind FROM port_incidents "
+        "WHERE switch_id=? AND status<>'resolved'", (sid,))}
+
+    counter_rows = []
+    state_deletes = []
+    state_rows = []
+    samples = []
+    deferred = []
     for ifx, cur in counters.items():
         ifx = int(ifx)
         prev = last.get(ifx)
-        q("INSERT OR REPLACE INTO port_counters(switch_id, if_index, ts, "
-          "in_octets, out_octets, in_errors, out_errors, in_discards, out_discards, "
-          "in_packets, out_packets, speed_bps, in_octets_bits, out_octets_bits) "
-          "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-          (sid, ifx, ts, cur["in_oct"], cur["out_oct"], cur["in_err"], cur["out_err"],
-           cur["in_disc"], cur["out_disc"], cur.get("in_packets"), cur.get("out_packets"),
-           cur["speed"], int(cur.get("in_oct_bits", 32)), int(cur.get("out_oct_bits", 32))))
+        counter_rows.append((
+            sid, ifx, ts, cur["in_oct"], cur["out_oct"], cur["in_err"], cur["out_err"],
+            cur["in_disc"], cur["out_disc"], cur.get("in_packets"), cur.get("out_packets"),
+            cur["speed"], int(cur.get("in_oct_bits", 32)), int(cur.get("out_oct_bits", 32))))
         if not prev:
-            q("DELETE FROM port_counter_state WHERE switch_id=? AND if_index=?", (sid, ifx))
+            state_deletes.append((sid, ifx))
             continue
         try:
             dt = (datetime.strptime(ts, TS_FMT) - datetime.strptime(prev["ts"], TS_FMT)).total_seconds()
@@ -406,15 +412,9 @@ def apply_port_counters(sw, counters, threshold):
                 report_errors = report_discards = True
                 combined_notified, confirmed = 1, combined_streak
             error_streak = discard_streak = error_notified = discard_notified = 0
-        q("INSERT INTO port_counter_state(switch_id, if_index, error_streak, discard_streak, "
-          "combined_streak, error_notified, discard_notified, combined_notified, updated) "
-          "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(switch_id, if_index) DO UPDATE SET "
-          "error_streak=excluded.error_streak, discard_streak=excluded.discard_streak, "
-          "combined_streak=excluded.combined_streak, error_notified=excluded.error_notified, "
-          "discard_notified=excluded.discard_notified, combined_notified=excluded.combined_notified, "
-          "updated=excluded.updated",
-          (sid, ifx, error_streak, discard_streak, combined_streak,
-           error_notified, discard_notified, combined_notified, ts))
+        state_rows.append((
+            sid, ifx, error_streak, discard_streak, combined_streak,
+            error_notified, discard_notified, combined_notified, ts))
         speed = cur["speed"] or prev["speed_bps"] or 0
         rates = traffic_rates(
             cur["in_oct"], prev["in_octets"], cur["out_oct"], prev["out_octets"], dt,
@@ -423,7 +423,9 @@ def apply_port_counters(sw, counters, threshold):
         # Недостоверный интервал сохраняется с нулевым трафиком, но без потери
         # ошибок/discards; следующий замер начнётся с только что записанного baseline.
         in_bps, out_bps = rates if rates is not None else (0.0, 0.0)
-        record_port_sample(sid, ifx, ts, in_bps, out_bps, errors, discards, speed)
+        samples.append({"switch_id": sid, "if_index": ifx, "ts": ts,
+                        "in_bps": in_bps, "out_bps": out_bps,
+                        "errors": errors, "discards": discards, "speed_bps": speed})
         load_pct = max(in_bps, out_bps) * 100 / speed if rates is not None and speed > 0 else None
         alert_text = None
         if report_errors or report_discards:
@@ -438,7 +440,49 @@ def apply_port_counters(sw, counters, threshold):
             )
         else:
             incident_specs = (("port_combined", combined_bad, combined_streak, bool(alert_text)),)
+        incident_jobs = []
         for incident_kind, incident_bad, incident_streak, include_details in incident_specs:
+            # Нормальный или ещё не подтверждённый порт без открытого инцидента
+            # не требует отдельного SQLite-подключения и транзакции.
+            confirmed_bad = incident_bad and incident_streak >= alert_cycles
+            if not confirmed_bad and (ifx, incident_kind) not in open_incidents:
+                continue
+            incident_jobs.append((incident_kind, incident_bad, incident_streak, include_details))
+        deferred.append((ifx, cur, errors, discards, load_pct, alert_text,
+                         in_bps, out_bps, speed, incident_jobs))
+
+    # Один цикл устройства фиксируется атомарно: при сбое не остаётся части
+    # счётчиков, состояния streak или часовой агрегации без остальных данных.
+    c = sqlite3.connect(DB_PATH, timeout=10)
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        c.executemany(
+            "INSERT OR REPLACE INTO port_counters(switch_id, if_index, ts, "
+            "in_octets, out_octets, in_errors, out_errors, in_discards, out_discards, "
+            "in_packets, out_packets, speed_bps, in_octets_bits, out_octets_bits) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", counter_rows)
+        c.executemany("DELETE FROM port_counter_state WHERE switch_id=? AND if_index=?",
+                      state_deletes)
+        c.executemany(
+            "INSERT INTO port_counter_state(switch_id, if_index, error_streak, discard_streak, "
+            "combined_streak, error_notified, discard_notified, combined_notified, updated) "
+            "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(switch_id, if_index) DO UPDATE SET "
+            "error_streak=excluded.error_streak, discard_streak=excluded.discard_streak, "
+            "combined_streak=excluded.combined_streak, error_notified=excluded.error_notified, "
+            "discard_notified=excluded.discard_notified, combined_notified=excluded.combined_notified, "
+            "updated=excluded.updated", state_rows)
+        record_port_samples(samples, c)
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+    # Внешние уведомления и жизненный цикл инцидентов начинаются только после
+    # успешного commit метрик. Порядок recovery → alert → high-load сохранён.
+    for ifx, cur, errors, discards, load_pct, alert_text, in_bps, out_bps, speed, incident_jobs in deferred:
+        for incident_kind, incident_bad, incident_streak, include_details in incident_jobs:
             incident = sync_port_incident(
                 sw, ifx, cur, incident_kind, incident_bad, incident_streak, alert_cycles,
                 errors=errors, discards=discards, load_pct=load_pct,
