@@ -1,4 +1,4 @@
-"""Настоящий Chromium: мобильная/desktop аналитика, tooltip и автообновление."""
+"""Настоящий Chromium: адаптивная навигация, аналитика, эксплуатация, SNMPv3 и Syslog."""
 from datetime import datetime, timedelta
 import json
 import os
@@ -354,6 +354,87 @@ def test_syslog_journal_filters_and_settings_have_no_dead_controls(
         assert page.locator("#syslog-port").input_value() == "15140"
         assert page.locator("#syslog-protocol").input_value() == "both"
         assert page.get_by_label("Отправлять важные Syslog-сообщения в Telegram").is_checked()
+        assert errors == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width", [390, 1024, 1280, 1382, 1440])
+def test_header_navigation_is_ordered_and_system_menu_is_keyboard_accessible(
+        browser, live_server, width):
+    context = browser.new_context(viewport={"width": width, "height": 900})
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        page.goto(f"{live_server}/login")
+        page.get_by_label("Логин").fill("tester")
+        page.get_by_label("Пароль", exact=True).fill("test-password")
+        page.get_by_role("button", name="Войти").click()
+        page.wait_for_load_state("networkidle")
+        assert page.evaluate("document.documentElement.scrollWidth") == width
+
+        system_menu = page.locator(".nav-menu")
+        utility_links = page.locator("header nav > .nav-utility")
+        if width == 390:
+            assert system_menu.is_hidden()
+            assert utility_links.count() == 4
+            assert page.locator("header nav > a:not(.nav-utility)").count() == 6
+            page.locator('header nav > a[aria-label="Syslog"]').click()
+            page.wait_for_load_state("networkidle")
+            assert page.url.endswith("/syslog")
+            assert 'on' in (page.locator(
+                'header nav > a[aria-label="Syslog"]').get_attribute("class") or "")
+        else:
+            assert system_menu.is_visible()
+            assert page.locator("header nav > .nav-utility:visible").count() == 0
+            assert page.locator("header nav > a:not(.nav-utility)").count() == 6
+            assert page.locator(".nav-pop a").count() == 4
+            layout = page.evaluate("""() => {
+                const nav = document.querySelector('header nav');
+                const items = [...document.querySelectorAll(
+                    'header nav > a, header nav > details > summary'
+                )].filter(item => item.getClientRects().length).map(item => {
+                    const box = item.getBoundingClientRect();
+                    return {left: box.left, right: box.right, top: box.top, bottom: box.bottom};
+                });
+                return {
+                    clientWidth: nav.clientWidth,
+                    scrollWidth: nav.scrollWidth,
+                    overlaps: items.slice(1).filter((box, index) =>
+                        box.left < items[index].right - 1).length,
+                    navLeft: nav.getBoundingClientRect().left,
+                    navRight: nav.getBoundingClientRect().right,
+                    itemLeft: Math.min(...items.map(box => box.left)),
+                    itemRight: Math.max(...items.map(box => box.right)),
+                };
+            }""")
+            assert layout["scrollWidth"] <= layout["clientWidth"] + 1, layout
+            assert layout["overlaps"] == 0, layout
+            assert layout["itemLeft"] >= layout["navLeft"] - 1, layout
+            assert layout["itemRight"] <= layout["navRight"] + 1, layout
+            if width >= 1321:
+                assert page.locator(".nav-menu > summary .nav-t").is_visible()
+
+            summary = page.locator(".nav-menu > summary")
+            summary.focus()
+            page.keyboard.press("Enter")
+            assert system_menu.get_attribute("open") is not None
+            page.keyboard.press("Tab")
+            assert page.locator(".nav-pop a").first.evaluate(
+                "element => element === document.activeElement")
+            page.keyboard.press("Escape")
+            assert system_menu.get_attribute("open") is None
+            assert summary.evaluate("element => element === document.activeElement")
+
+            summary.click()
+            page.locator('.nav-pop a[href$="/syslog"]').click()
+            page.wait_for_load_state("networkidle")
+            assert page.url.endswith("/syslog")
+            assert "on" in (page.locator(".nav-menu > summary").get_attribute("class") or "")
+            page.locator(".nav-menu > summary").click()
+            page.locator("main").click()
+            assert system_menu.get_attribute("open") is None
         assert errors == []
     finally:
         context.close()
