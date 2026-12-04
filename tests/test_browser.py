@@ -8,6 +8,7 @@ from playwright.sync_api import sync_playwright
 
 from switch_monitor.analytics import record_port_link, record_port_sample
 from switch_monitor.config import TS_FMT
+from switch_monitor import syslog as syslog_service
 from switch_monitor.users import create_user
 
 pytestmark = pytest.mark.browser
@@ -212,7 +213,7 @@ def test_desktop_operations_cards_and_manual_refresh(browser, live_server):
     try:
         metrics = _viewport_metrics(page, 1280)
         assert metrics["scrollWidth"] == 1280, metrics["offenders"]
-        assert page.locator(".operation-check").count() == 6
+        assert page.locator(".operation-check").count() == 7
         assert page.locator(".operations-summary").evaluate(
             "element => getComputedStyle(element).gridTemplateColumns.split(' ').length") == 3
         with page.expect_response(
@@ -286,6 +287,73 @@ def test_snmpv3_auth_priv_form_and_fast_diagnostic(
         assert "browser-priv-password" not in body and "browser-priv-password" not in html
         assert stored["snmp_v3_auth_key"] not in html
         assert stored["snmp_v3_priv_key"] not in html
+        assert errors == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_syslog_journal_filters_and_settings_have_no_dead_controls(
+        browser, live_server, switch_factory, width):
+    sw = switch_factory(name="Browser Syslog", ip="192.0.2.120")
+    known = syslog_service.parse_syslog(
+        b"<11>Oct 11 22:14:15 browser-sw daemon[12]: needle <script>alert(1)</script>",
+        sw["ip"])
+    unknown = syslog_service.parse_syslog(
+        b"<14>1 2026-12-04T10:00:00Z unknown-host app - - - Unknown message",
+        "198.51.100.120", "tcp")
+    syslog_service.store_messages([known, unknown])
+
+    context = browser.new_context(viewport={"width": width, "height": 1000})
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        page.goto(f"{live_server}/login")
+        page.get_by_label("Логин").fill("tester")
+        page.get_by_label("Пароль", exact=True).fill("test-password")
+        page.get_by_role("button", name="Войти").click()
+        page.wait_for_load_state("networkidle")
+        page.goto(f"{live_server}/syslog?period=all", wait_until="networkidle")
+        assert page.locator(".syslog-table tbody tr").count() == 2
+        assert page.locator(".syslog-details").count() == 2
+        metrics = _viewport_metrics(page, width)
+        assert metrics["scrollWidth"] == width, metrics["offenders"]
+        if width == 390:
+            assert page.locator(".syslog-table").evaluate(
+                "element => getComputedStyle(element).display") == "block"
+            assert page.locator(".syslog-filters").evaluate(
+                "element => getComputedStyle(element).gridTemplateColumns.split(' ').length") == 1
+        else:
+            assert page.locator(".syslog-table").evaluate(
+                "element => getComputedStyle(element).display") == "table"
+
+        page.locator("#syslog-device").select_option(str(sw["id"]))
+        page.get_by_role("button", name="Применить").click()
+        page.wait_for_load_state("networkidle")
+        assert page.locator(".syslog-table tbody tr").count() == 1
+        assert "Browser Syslog" in page.locator(".syslog-source").inner_text()
+        assert "needle <script>alert(1)</script>" in page.locator(".syslog-text").inner_text()
+        assert errors == []
+
+        page.goto(f"{live_server}/settings#panel-integrations", wait_until="networkidle")
+        assert page.locator("#panel-integrations").is_visible()
+        page.get_by_label("IP прослушивания").fill("127.0.0.1")
+        page.locator("#syslog-port").fill("15140")
+        page.locator("#syslog-protocol").select_option("both")
+        page.get_by_label("Хранить сообщений, дней").fill("14")
+        page.get_by_label("Максимум строк в журнале").fill("50000")
+        page.get_by_label("Отправлять важные Syslog-сообщения в Telegram").check()
+        page.locator("#syslog-notify-level").select_option("3")
+        page.get_by_label("Уведомлять также о сообщениях без привязки к устройству").check()
+        page.get_by_label("Не более уведомлений в минуту").fill("7")
+        metrics = _viewport_metrics(page, width)
+        assert metrics["scrollWidth"] == width, metrics["offenders"]
+        page.get_by_role("button", name="Сохранить настройки").click()
+        page.wait_for_load_state("networkidle")
+        assert page.locator("#syslog-port").input_value() == "15140"
+        assert page.locator("#syslog-protocol").input_value() == "both"
+        assert page.get_by_label("Отправлять важные Syslog-сообщения в Telegram").is_checked()
         assert errors == []
     finally:
         context.close()

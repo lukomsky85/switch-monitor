@@ -14,6 +14,7 @@ from .config import (
 )
 from .monitoring import db_stats, monitor_health
 from .runtime import runtime_status
+from .syslog import syslog_status
 from .updates import git_status_info
 
 _DATABASE_CHECK_LOCK = threading.Lock()
@@ -94,6 +95,25 @@ def operational_status():
     checks.append(_check(
         "monitor", "Опрос устройств", monitor_state, monitor_summary,
         last_cycle=monitor["last_cycle"], error=monitor["last_error"],
+    ))
+
+    syslog = syslog_status()
+    if syslog["state"] == "disabled":
+        syslog_state, syslog_summary = "ok", "Выключен; сетевой порт закрыт"
+    elif syslog["state"] == "standby":
+        syslog_state, syslog_summary = "ok", "Приём приостановлен на standby"
+    elif syslog["state"] == "listening":
+        syslog_state = "warning" if syslog["last_error"] else "ok"
+        syslog_summary = (f"Слушает {syslog['protocol'].upper()} "
+                          f"{syslog['bind']}:{syslog['port']}; сохранено {syslog['stored']}")
+    elif syslog["state"] == "error":
+        syslog_state, syslog_summary = "critical", "Приёмник включен, но сокет не слушает"
+    else:
+        syslog_state, syslog_summary = "warning", "Ожидается запуск фонового приёмника"
+    checks.append(_check(
+        "syslog", "Syslog", syslog_state, syslog_summary,
+        error=syslog["last_error"], received=syslog["received"],
+        stored=syslog["stored"], dropped=syslog["dropped"],
     ))
 
     backup_error = backups["loop"]["last_error"]
@@ -179,5 +199,5 @@ def operational_status():
         "node": {"id": CLUSTER_NODE_ID, "primary": primary, "cluster_enabled": CLUSTER_ENABLED},
         "checks": checks, "database": database, "monitor": monitor,
         "backups": backups, "runtime": runtime, "cluster": cluster_info, "git": git,
-        "last_database_check": _LAST_DATABASE_CHECK,
+        "syslog": syslog, "last_database_check": _LAST_DATABASE_CHECK,
     }

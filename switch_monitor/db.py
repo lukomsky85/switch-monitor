@@ -95,6 +95,29 @@ def init_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, text TEXT
     );
     CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
+    CREATE TABLE IF NOT EXISTS syslog_messages(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        received_at TEXT NOT NULL,
+        device_ts TEXT,
+        source_ip TEXT NOT NULL,
+        switch_id INTEGER,
+        hostname TEXT,
+        format TEXT NOT NULL CHECK(format IN ('rfc3164','rfc5424')),
+        facility INTEGER NOT NULL CHECK(facility BETWEEN 0 AND 23),
+        severity INTEGER NOT NULL CHECK(severity BETWEEN 0 AND 7),
+        app_name TEXT,
+        procid TEXT,
+        msgid TEXT,
+        structured_data TEXT,
+        message TEXT NOT NULL,
+        raw TEXT NOT NULL,
+        protocol TEXT NOT NULL CHECK(protocol IN ('udp','tcp')),
+        truncated INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS syslog_received ON syslog_messages(received_at, id);
+    CREATE INDEX IF NOT EXISTS syslog_switch ON syslog_messages(switch_id, received_at, id);
+    CREATE INDEX IF NOT EXISTS syslog_severity ON syslog_messages(severity, received_at, id);
+    CREATE INDEX IF NOT EXISTS syslog_source ON syslog_messages(source_ip, received_at, id);
     CREATE TABLE IF NOT EXISTS outbox(
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, text TEXT
     );

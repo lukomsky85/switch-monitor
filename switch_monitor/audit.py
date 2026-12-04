@@ -25,6 +25,7 @@ ACTIONS = {
     "settings_mt_test": "settings.mikrotik_test",
     "settings_chats": "settings.telegram_chats",
     "settings_test": "settings.telegram_test",
+    "syslog_clear": "syslog.clear",
     "config_import": "config.import",
     "backup_create": "backup.create",
     "api_backup_create": "backup.create",

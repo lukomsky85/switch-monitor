@@ -110,6 +110,17 @@ DEFAULTS = {
     "daily_report_hour": "9",    # час отправки (0-23)
     "uptime_track": "1",         # писать историю доступности для графиков
     "uptime_resolution": "5",    # минут: как часто писать точку в uptime_log (не чаще)
+    # ── Syslog: приёмник выключен, пока администратор явно его не включит ──
+    "syslog_enabled": "0",
+    "syslog_bind": "0.0.0.0",
+    "syslog_port": "1514",       # непривилегированный порт по умолчанию
+    "syslog_protocol": "udp",   # udp | tcp | both
+    "syslog_keep_days": "30",
+    "syslog_max_rows": "100000",
+    "syslog_notify": "0",
+    "syslog_notify_level": "4", # warning и важнее (severity <= 4)
+    "syslog_notify_unknown": "0",
+    "syslog_notify_per_min": "5",
     # ── Обновление через Git ──
     "auto_update": "0",          # автоматически проверять и применять обновления
     "update_check_interval_h": "6",  # часов между проверками (при auto_update=1)

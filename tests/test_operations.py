@@ -41,7 +41,7 @@ def test_operations_status_is_local_json_without_database_path(
     assert data["node"]["primary"] is True
     assert "path" not in data["database"]
     assert {item["id"] for item in data["checks"]} == {
-        "database", "monitor", "backups", "runtime", "cluster", "git"}
+        "database", "monitor", "backups", "runtime", "cluster", "git", "syslog"}
     assert data["runtime"] == {"started": False, "tasks": []}
     assert data["backups"]["overdue"] is True
 

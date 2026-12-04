@@ -2,7 +2,7 @@
 
 ### Мониторинг коммутаторов, портов и сетевых устройств с уведомлениями в Telegram
 
-**Switch Monitor** — самостоятельно размещаемая веб-панель на Python, Flask и SQLite для наблюдения за коммутаторами, серверами и другими сетевыми устройствами. Приложение объединяет ICMP/TCP/SNMP-мониторинг, контроль портов, историю MAC-адресов, интеграцию с MikroTik, журнал событий, резервное копирование и отказоустойчивую схему active-passive.
+**Switch Monitor** — самостоятельно размещаемая веб-панель на Python, Flask и SQLite для наблюдения за коммутаторами, серверами и другими сетевыми устройствами. Приложение объединяет ICMP/TCP/SNMP-мониторинг, контроль портов, историю MAC-адресов, интеграцию с MikroTik, журнал событий, приём Syslog RFC 3164/5424, резервное копирование и отказоустойчивую схему active-passive.
 
 Подходит для небольшой офисной сети, провайдера, системного администратора и домашней лаборатории: не требует внешней СУБД, устанавливается как systemd-служба и работает через обычный браузер.
 
@@ -14,6 +14,7 @@
 ![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?logo=sqlite)
 ![Gunicorn](https://img.shields.io/badge/Gunicorn-production-499848?logo=gunicorn&logoColor=white)
 ![SNMP](https://img.shields.io/badge/SNMP-v1%20%2F%20v2c%20%2F%20v3-2563EB)
+![Syslog](https://img.shields.io/badge/Syslog-RFC%203164%20%2F%205424-475569)
 ![Telegram](https://img.shields.io/badge/Telegram-alerts%20%2F%20bot-26A5E4?logo=telegram&logoColor=white)
 
 ![Актуальная главная панель Switch Monitor: состояние устройств, фильтры, разделы «Инциденты» и «Аналитика» и меню учётной записи](docs/images/dashboard.png)
@@ -25,6 +26,7 @@
 - **Всё необходимое в одной панели.** Доступность устройств, состояние портов, ошибки интерфейсов, клиенты, события, петли и история доступности.
 - **Быстрые уведомления.** Telegram-оповещения о падении и восстановлении, перезагрузках, изменениях портов, новых и перемещённых MAC-адресах, высокой загрузке и ошибках.
 - **Понятная диагностика.** SNMP-диагностика, задержка, время последней проверки, последнее изменение состояния и полный текст ошибки доступны прямо в интерфейсе.
+- **Единый журнал событий устройств.** Необязательный primary-only Syslog-приёмник нормализует RFC 3164/5424, связывает записи с устройствами, фильтрует историю и применяет ограниченные правила Telegram-уведомлений.
 - **Без тяжёлой инфраструктуры.** Flask, SQLite и системные утилиты; отдельные PostgreSQL, Redis или Elasticsearch не нужны.
 - **Готово к production.** Gunicorn, systemd, проверки готовности, ограничение записи на standby и автоматическое обслуживание SQLite.
 - **Резервное копирование из коробки.** Автоматические и ручные gzip-копии, проверка выбранного архива без восстановления, скачивание, восстановление и защитный снимок перед восстановлением.
@@ -113,6 +115,32 @@ POST /api/incidents/<id>/ack
 ```
 
 `limit` принимает значения от 1 до 500. Принятие в работу идемпотентно; завершённый инцидент повторно открыть через ACK нельзя. Как и остальные изменения, POST на standby отклоняется штатной read-only защитой, а снимок SQLite переносит журнал на второй узел.
+
+### Syslog от сетевых устройств
+
+Пятый этап добавляет отдельный раздел **«Syslog»** (`/syslog`) и primary-only приёмник сообщений:
+
+- Поддерживаются **RFC 3164** и **RFC 5424**: PRI разделяется на facility/severity, сохраняются timestamp источника, hostname, app name, PID, MSGID, structured data, текст и исходное сообщение. NILVALUE и UTF-8 BOM обрабатываются штатно. Время `received_at` всегда назначает сервер, поэтому неправильные часы устройства не нарушают хронологию приёма.
+- Транспорт настраивается как **UDP, TCP или оба протокола на одном порту**. TCP поддерживает RFC 6587 octet-counting и newline-delimited framing, частичные кадры и несколько сообщений в одном соединении. По умолчанию используется непривилегированный порт **1514**.
+- **Приёмник по умолчанию выключен.** Порт не открывается, пока администратор явно не включит его в **«Настройки → Интеграции»**. Bind можно ограничить конкретным IPv4/IPv6-адресом или `127.0.0.1`; изменения порта, адреса и транспорта применяются фоновой задачей без перезапуска.
+- Привязка выполняется сначала по **source IP**, затем по hostname как IP или точному имени устройства. Сообщения неизвестных источников не отбрасываются: они получают `switch_id=NULL` и доступны фильтром **«Без привязки»**. При удалении устройства история сохраняется и становится непривязанной.
+- Журнал фильтруется по устройству, severity, UDP/TCP, периоду 1 час/24 часа/7/30 дней/всё время и тексту сообщения, hostname, app name или source IP. Записи выводятся страницами по 100 строк; исходный текст доступен в раскрывающемся блоке. HTML в сетевом сообщении экранируется, а ответы страницы и status API имеют `Cache-Control: no-store`.
+- Один кадр ограничен 65 535 байтами, текст сообщения сохраняется до 4 096 символов, raw — до 8 192; факт усечения отмечается. Очередь ограничена 5 000 записей, TCP — 128 одновременными клиентами. Запись выполняется пакетами до 200 сообщений через `executemany` и один `BEGIN IMMEDIATE`/commit на batch, без SQLite-подключения на каждое сообщение. При переполнении отбрасывается новое сообщение, а счётчик `dropped` показывает потерю.
+- Retention задаётся сроком от 1 до 365 дней и пределом от 1 000 до 1 000 000 строк. Общий SQLite maintenance удаляет записи старше срока и старейшие строки сверх лимита. Таблица `syslog_messages` входит в обычные резервные копии и HA-снимки.
+- Telegram-правила включаются отдельно: порог severity от Emergency до Debug, необязательные уведомления от неизвестных источников, dedup одинаковых сообщений на 5 минут и общий лимит 1–60 уведомлений в минуту. Уведомления ставятся в существующий outbox **только после успешного commit**; сбой outbox не удаляет сохранённое сообщение и не останавливает приёмник.
+- На **standby сокеты закрыты**, а listener автоматически появляется после назначения узла primary. Heartbeat и последняя ошибка видны в **«Эксплуатация»**. Отдельный Syslog-check показывает disabled/standby/listening/error, числа received/stored/dropped и ошибки разбора. Ошибка Syslog не добавлена в readiness опроса устройств и сама по себе не вызывает HA-switchover.
+
+Аутентифицированные endpoints:
+
+```text
+GET  /syslog
+GET  /api/syslog/status
+POST /syslog/clear             # только администратор и primary; действие попадает в аудит
+```
+
+`GET /api/syslog/status` доступен всем ролям на чтение. Настройки и полная очистка журнала — только администратору. Установщик уже выдаёт службе `CAP_NET_BIND_SERVICE`, поэтому при явном выборе порта 514 дополнительных capabilities не требуется. **Firewall автоматически не изменяется:** откройте выбранный UDP/TCP-порт только для адресов доверенных источников. В HA настраивайте отправку на VIP.
+
+> Классический Syslog не аутентифицирует отправителя, а реализованный TCP не добавляет TLS. Не публикуйте порт в интернете; используйте management VLAN, firewall/ACL и список разрешённых адресов источников. Это приёмник и журнал, а не TLS-терминатор или внешний Syslog-relay.
 
 ### Надёжность и обслуживание
 
@@ -244,7 +272,9 @@ gunicorn --config gunicorn.conf.py app:app
 
 ## Автоматические тесты и CI
 
-Тестовый набор использует временную SQLite-базу и отдельный каталог резервных копий для каждой проверки и не изменяет рабочий `monitor.db`. Внешние SNMP- и Telegram-запросы не выполняются. Покрыты миграции и идемпотентный backfill, SNMP-дельты и сбросы счётчиков, подтверждение errors/discards, жизненный цикл инцидентов, API, CSRF, standby read-only, межузловая авторизация и SHA-256/целостность HA-снимков. SNMPv3-группа проверяет все security levels, создание реальных USM-объектов PySNMP, GET/GETNEXT/GETBULK через контролируемый async transport, HKDF/Fernet round-trip и wrong-key failure, сохранение/очистку ключей, импорт/экспорт, HC counters и отсутствие секретов в HTML/JSON/диагностике; физический SNMPv3-коммутатор автотестами не эмулируется. Отдельная security-группа проверяет матрицу ролей, Basic Auth по БД, cookie-флаги, idle/absolute expiry, завершение сессий, rate limit, защиту последнего администратора и маскирование секретов. Эксплуатационные тесты проверяют liveness/readiness, RBAC, `no-store`, отсутствие пути к БД и внешних запросов в быстрой сводке, блокировку параллельного `integrity_check`, heartbeat и маскирование URL-секретов, коды ошибок API, аудит, сохранение результата проверки архива и неизменность рабочей БД. Chromium-проверки открывают настоящие страницы входа, аналитики, эксплуатации и SNMPv3-формы на мобильной и desktop-ширине, проверяют вход/выход, права наблюдателя, оси, отсутствие переполнения, tooltip, автообновление, сохранение authPriv и быструю диагностику через HTTP endpoint.
+Тестовый набор использует временную SQLite-базу и отдельный каталог резервных копий для каждой проверки и не изменяет рабочий `monitor.db`. Внешние SNMP- и Telegram-запросы не выполняются. Покрыты миграции и идемпотентный backfill, SNMP-дельты и сбросы счётчиков, подтверждение errors/discards, жизненный цикл инцидентов, API, CSRF, standby read-only, межузловая авторизация и SHA-256/целостность HA-снимков. SNMPv3-группа проверяет все security levels, создание реальных USM-объектов PySNMP, GET/GETNEXT/GETBULK через контролируемый async transport, HKDF/Fernet round-trip и wrong-key failure, сохранение/очистку ключей, импорт/экспорт, HC counters и отсутствие секретов в HTML/JSON/диагностике; физический SNMPv3-коммутатор автотестами не эмулируется. Отдельная security-группа проверяет матрицу ролей, Basic Auth по БД, cookie-флаги, idle/absolute expiry, завершение сессий, rate limit, защиту последнего администратора и маскирование секретов. Эксплуатационные тесты проверяют liveness/readiness, RBAC, `no-store`, отсутствие пути к БД и внешних запросов в быстрой сводке, блокировку параллельного `integrity_check`, heartbeat и маскирование URL-секретов, коды ошибок API, аудит, сохранение результата проверки архива и неизменность рабочей БД. Chromium-проверки открывают настоящие страницы входа, аналитики, эксплуатации, SNMPv3-формы и Syslog на мобильной и desktop-ширине, проверяют вход/выход, права наблюдателя, оси, отсутствие переполнения, tooltip, автообновление, сохранение authPriv, фильтры и настройки Syslog, экранирование сетевого текста и быструю диагностику через HTTP endpoint.
+
+Syslog-группа отдельно проверяет разбор RFC 3164/5424, NILVALUE, UTF-8 BOM и несколько structured-data элементов, управляющие символы и усечение, RFC 6587 octet-counting/newline framing и частичные TCP-кадры. Integration-проверки используют временную SQLite и реальные локальные UDP/TCP-сокеты без внешней сети: подтверждают приоритет source IP, hostname fallback, сохранение неизвестных источников, фильтры и pagination, primary-only lifecycle, закрытие сокетов на standby, live reconfiguration, ограниченную очередь, batch commit/rollback, retention и отсутствие записи в рабочую БД. Правила уведомлений проверяются на threshold, known-only, dedup, rate limit, запрет outbox до commit и сохранность журнала при сбое outbox. Веб-группа дополнительно покрывает RBAC, `no-store`, XSS, очистку журнала, аудит и валидацию настроек.
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
@@ -291,6 +321,25 @@ python3 tests/benchmark_scalability.py --devices 100 --uptime-points 48 --ports 
 
 Для портовой строки «после» три read-запроса — это чтение предыдущих счётчиков, streak-состояний и открытых инцидентов; пакетная запись учитывается отдельно как одна транзакция, а не приравнивается к числу внутренних SQL-операций. Абсолютное время зависит от процессора, диска, SQLite и параллельной нагрузки. Эти измерения характеризуют только аналитику и сохранение уже полученных счётчиков: **они не доказывают поддержку конкретного числа физических коммутаторов** и не включают задержки SNMP-ответов, таймауты, retries, пропускную способность сети, Telegram и HA-репликацию. Реальный безопасный интервал опроса нужно подбирать на целевом оборудовании по длительности полного цикла и эксплуатационным метрикам.
 
+### Syslog: воспроизводимый замер пятого этапа
+
+`tests/benchmark_syslog.py` измеряет production parser, привязку, пакетное сохранение, проверку notification rules и фильтрованный запрос во временной SQLite. Сокеты, внешняя сеть и Telegram не используются:
+
+```bash
+python3 tests/benchmark_syslog.py --messages 10000 --batch 200 --repeat 3
+```
+
+Контрольный запуск в Linux x86_64, Python 3.12.12 и SQLite 3.40.1:
+
+| Операция | Нагрузка | Результат |
+|---|---|---:|
+| Parse и normalization | 10 000 сообщений RFC 3164/5424 | 0,18747 с; 53 341 сообщение/с |
+| Mapping и batch persistence | 10 000 сообщений; 50 batch по 200; 3 запуска | 0,17741 / 0,17557 / 0,17497 с |
+| Медиана persistence | 10 000 сообщений на запуск | 0,17557 с; 56 957 сообщений/с |
+| Фильтрованный запрос | 10 000 совпадений; страница 100 строк | 0,01885 с |
+
+Во всех трёх persistence-запусках сохранено ровно 10 000 строк. Это **синтетический in-process benchmark**, а не измерение реальной UDP/TCP-сети: он не включает потери датаграмм, сетевые задержки, число одновременных клиентов, доставку Telegram, HA-репликацию и поведение физических коммутаторов. Пропускную способность и retention на production-узле следует проверять отдельно под ожидаемой нагрузкой.
+
 ## Структура проекта
 
 `app.py` остаётся совместимой точкой запуска, а реализация разделена на доменные модули пакета `switch_monitor`:
@@ -322,6 +371,7 @@ switch-monitor/
     ├── snmp.py                 # BER, SNMP GET/GETNEXT/GETBULK и walk
     ├── network.py              # FDB, клиенты, traps, MikroTik и Ubiquiti
     ├── monitoring.py           # опрос устройств, порты и обслуживание БД
+    ├── syslog.py               # RFC 3164/5424, UDP/TCP, batch persistence и журнал Syslog
     ├── incidents.py            # жизненный цикл и история портовых инцидентов
     ├── analytics.py            # графики портов, часовые агрегаты и рейтинги
     ├── topology.py             # зависимости, maintenance и uptime
@@ -341,7 +391,7 @@ switch-monitor/
 Switch Monitor использует схему **active-passive**:
 
 1. keepalived назначает виртуальный IP текущему primary-узлу;
-2. только primary выполняет опрос и принимает изменения;
+2. только primary выполняет опрос, принимает изменения и открывает настроенные SNMP trap/Syslog-приёмники;
 3. standby работает в режиме read-only;
 4. standby периодически получает согласованный SQLite-снимок по HTTP(S);
 5. SHA-256 подтверждает целостность реплики;
@@ -401,7 +451,7 @@ sudo bash install.sh slave IP_PRIMARY 8080
 
 При подключении standby к primary, настроенному кнопкой, параметры `CLUSTER_SECRET`, `VRRP_PASS` и `SNMPV3_KEY` доступны администратору в `/etc/switch-monitor.env` на primary. Передавайте их только по защищённому каналу и не публикуйте в issues, скриншотах или журнале.
 
-Для мгновенных SNMP traps настраивайте отправку на VIP кластера. Изменения конфигурации выполняйте через VIP текущего primary.
+Для мгновенных SNMP traps и включённого Syslog настраивайте отправку на VIP кластера: standby не открывает эти приёмники, а после switchover listener запускается на новом primary. Журнал `syslog_messages` переносится обычной SQLite-репликацией. Изменения конфигурации выполняйте через VIP текущего primary.
 
 ## Обновление и откат
 
@@ -467,7 +517,7 @@ sudo bash install.sh slave IP_PRIMARY 8080
 
 ## English overview
 
-**Switch Monitor** is a lightweight, self-hosted network switch and device monitoring dashboard built with Python, Flask and SQLite. It provides ICMP, TCP and SNMP v1/v2c checks, watched switch ports, traffic and error counters, MAC-address history, MikroTik integration, Telegram alerts and bot commands, uptime history, configuration export, compressed backups and safe restore.
+**Switch Monitor** is a lightweight, self-hosted network switch and device monitoring dashboard built with Python, Flask and SQLite. It provides ICMP, TCP and SNMP v1/v2c/v3 checks, watched switch ports, traffic and error counters, MAC-address history, MikroTik integration, Telegram alerts and bot commands, uptime history, an optional RFC 3164/5424 Syslog journal, configuration export, compressed backups and safe restore.
 
 The dashboard includes a 24-hour outage filter that keeps recovered devices in the results and shows the latest outage timestamp in the device details.
 
@@ -483,6 +533,8 @@ The responsive **Incidents** journal adds a persistent lifecycle on top of those
 
 The **Analytics** page provides 24-hour, 7-day and 30-day port history with inbound/outbound averages and peaks, separate errors and discards, link speed and confirmed link/speed changes. Detailed samples cover the last 24 hours, while compact hourly aggregates retain totals and peaks for longer periods. Interactive SVG charts include tooltips, keyboard navigation, a tabular data view and mobile layouts without external chart libraries. The summary, charts and rankings refresh in place every five seconds, with overlapping-request protection and paused updates in hidden tabs. Port rankings identify recurring errors/discards and link instability; device rankings calculate actual downtime within observed intervals and cap observation gaps so a stopped monitor is not reported as a network-wide outage. Counter resets cannot create negative deltas. Raw counters are retained for two days, hourly and link history for 30 days, and uptime samples for 35 days; existing counters are backfilled once during the automatic migration. Authenticated read-only APIs are available at `GET /api/analytics/port?switch_id=<id>&if_index=<ifIndex>&period=24h|7d|30d` and `GET /api/analytics/rankings?period=24h|7d|30d`.
 
+The optional **Syslog** receiver is disabled by default and opens no network port until an administrator explicitly enables it. It parses RFC 3164 and RFC 5424 over UDP, TCP or both, including RFC 6587 octet-counting and newline-delimited framing. Messages are normalized, bounded and stored in SQLite batches, linked first by source IP and then by hostname/device name; unknown sources remain searchable with a NULL device association. The responsive journal supports device, severity, protocol, period and text filters, pagination, safe raw-message display and admin-only audited clearing. Separate Telegram rules provide severity thresholds, known-source-only filtering, five-minute deduplication and a global per-minute limit, with notification enqueueing only after a successful database commit. Retention is controlled by age and row count. The receiver runs only on the HA primary, closes on standby, applies listener reconfiguration live and reports counters, heartbeat and errors through **Operations** and `GET /api/syslog/status`. Classic Syslog does not authenticate senders, and the implemented TCP transport does not add TLS; restrict the configured port with firewall/ACL rules and send cluster traffic to the VIP.
+
 For production deployments, Switch Monitor includes a Gunicorn configuration and a systemd installer. Its optional active-passive HA mode uses keepalived/VRRP, a local SQLite database on each node and authenticated HTTP(S) snapshot replication — no shared NFS or sshfs database is required. Cluster-aware Git updates and rollback, readiness checks, standby read-only mode and controlled switchover help keep the monitoring service manageable and resilient.
 
 The administrator-only **Operations** page provides a fast local summary of SQLite, polling, backup scheduling, background-thread heartbeats, cached HA peer state and the local Git checkout without Git fetch, Telegram, SNMP or peer HTTP requests. A manual query-only database check runs full `integrity_check` and `foreign_key_check` with concurrent-run protection. Individual `.db.gz` archives can be verified in a temporary file — including SHA-256, SQLite integrity and required tables — without restoring or replacing the live database; the latest result is stored in `backup_checks`. `/healthz/live` is a separate process liveness endpoint, while the existing `/healthz` and `/healthz/ready` retain their previous behavior.
@@ -491,9 +543,9 @@ Public HTTPS updates require no token and run without interactive Git prompts. B
 
 A single node can become the cluster primary from **Settings → Cluster**. The setup form accepts a free VIP, prefix length, network interface and optional standby IP. A root-owned helper registered by the installer performs the system changes; the web application only submits a validated JSON request and never receives the generated cluster secrets. Existing installations must rerun the updated installer once in `single` mode with their current port to register this helper before the button becomes available.
 
-**Project structure:** `app.py` remains the compatible entry point, while the `switch_monitor` package separates configuration, SQLite, authentication, HA, backups, Git updates, SNMP, network integrations, monitoring, notifications, reports and runtime startup. Web handlers live in `switch_monitor/routes/`, and Jinja templates live in `switch_monitor/templates/`. Routes share one Flask object without Blueprint prefixes, preserving existing URLs and endpoint names. Copy or install the whole repository, including the package and both subdirectories; `app.py` alone is no longer sufficient.
+**Project structure:** `app.py` remains the compatible entry point, while the `switch_monitor` package separates configuration, SQLite, authentication, HA, backups, Git updates, SNMP, network integrations, monitoring, Syslog, notifications, reports and runtime startup. Web handlers live in `switch_monitor/routes/`, and Jinja templates live in `switch_monitor/templates/`. Routes share one Flask object without Blueprint prefixes, preserving existing URLs and endpoint names. Copy or install the whole repository, including the package and both subdirectories; `app.py` alone is no longer sufficient.
 
-**Tests and CI:** install `requirements-dev.txt` and run `python -m pytest -q`, or select `-m 'not browser'` / `-m browser`. Each test uses a temporary SQLite database and backup directory. The suite covers migrations, SNMP deltas, incidents, authenticated APIs, HA snapshot integrity, RBAC, session expiry, login throttling, secret redaction, operational diagnostics, backup verification without restore and real Chromium login/logout, responsive layouts and manual database checks. GitHub Actions runs both groups on every push and pull request.
+**Tests and CI:** install `requirements-dev.txt` and run `python -m pytest -q`, or select `-m 'not browser'` / `-m browser`. Each test uses a temporary SQLite database and backup directory. The suite covers migrations, SNMP deltas, incidents, authenticated APIs, HA snapshot integrity, RBAC, session expiry, login throttling, secret redaction, operational diagnostics, backup verification without restore and real Chromium login/logout, responsive layouts and manual database checks. Syslog tests cover both message formats, TCP framing, local UDP/TCP receive, primary-only lifecycle, batch rollback, bounded queues, retention, mapping, filters, notification rules, XSS and settings validation. Reproducible synthetic benchmarks are provided for scalability and Syslog parser/SQLite workloads. GitHub Actions runs both test groups on every push and pull request.
 
 **Quick start:**
 

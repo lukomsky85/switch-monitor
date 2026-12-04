@@ -280,6 +280,7 @@ def delete(sid):
     q("DELETE FROM port_counters WHERE switch_id=?", (sid,))
     q("DELETE FROM port_hourly WHERE switch_id=?", (sid,))
     q("DELETE FROM port_link_history WHERE switch_id=?", (sid,))
+    q("UPDATE syslog_messages SET switch_id=NULL WHERE switch_id=?", (sid,))
     q("DELETE FROM switches WHERE id=?", (sid,))
     return redirect(url_for("index"))
 

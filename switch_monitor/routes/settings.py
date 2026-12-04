@@ -1,4 +1,6 @@
 """Веб-маршруты: settings."""
+import ipaddress
+
 from flask import flash
 from flask import jsonify
 from flask import redirect
@@ -15,6 +17,7 @@ from ..notifications import find_chats, mask_pass, mask_token, send_telegram
 from .cluster import cluster_enable_status
 from ..security import admin_required
 from ..snmp import SNMP_TRAP_PORT
+from ..syslog import syslog_status
 from ..updates import _trigger_restart, git_apply_update_cluster, git_check_update, git_rollback_info, git_status_info
 
 @app.route("/api/db/maintenance", methods=["POST"])
@@ -116,10 +119,41 @@ def settings_mt_test():
     return redirect(url_for("settings"))
 
 
+def save_syslog_settings(f):
+    bind = f.get("syslog_bind", "0.0.0.0").strip() or "0.0.0.0"
+    try:
+        ipaddress.ip_address(bind)
+    except ValueError as exc:
+        raise ValueError("Syslog bind: укажите IP-адрес, например 0.0.0.0, 127.0.0.1 или ::") from exc
+    protocol = f.get("syslog_protocol", "udp")
+    if protocol not in ("udp", "tcp", "both"):
+        protocol = "udp"
+    set_setting("syslog_bind", bind[:64])
+    set_setting("syslog_protocol", protocol)
+    for key in ("syslog_enabled", "syslog_notify", "syslog_notify_unknown"):
+        set_setting(key, "1" if f.get(key) else "0")
+    for key, default, low, high in (
+            ("syslog_port", "1514", 1, 65535),
+            ("syslog_keep_days", "30", 1, 365),
+            ("syslog_max_rows", "100000", 1000, 1000000),
+            ("syslog_notify_level", "4", 0, 7),
+            ("syslog_notify_per_min", "5", 1, 60)):
+        try:
+            value = max(low, min(high, int(f.get(key, default))))
+        except (TypeError, ValueError):
+            value = int(default)
+        set_setting(key, str(value))
+
+
 @app.route("/settings", methods=["GET", "POST"])
 @admin_required
 def settings():
     if request.method == "POST":
+        try:
+            save_syslog_settings(request.form)
+        except ValueError as e:
+            flash(str(e))
+            return redirect(url_for("settings"))
         tok = request.form.get("tg_token", "").strip()
         if tok != mask_token(get_settings()["tg_token"]):   # маска = «не менять»
             set_setting("tg_token", tok)
@@ -181,6 +215,7 @@ def settings():
                            last_error=s.get("tg_last_error", ""),
                            pending=q("SELECT COUNT(*) c FROM outbox", one=True)["c"],
                            trap_stats=TRAP_STATS, trap_port=SNMP_TRAP_PORT,
+                           syslog=syslog_status(s),
                            cluster_nodes=cluster_status(), cluster_am_primary=cluster_am_i_primary(),
                            cluster_node_id=CLUSTER_NODE_ID, cluster_enabled=CLUSTER_ENABLED,
                            cluster_enable=cluster_enable_status(),

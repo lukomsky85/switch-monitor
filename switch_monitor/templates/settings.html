@@ -119,6 +119,30 @@
 Включите API: <code>/ip service enable api</code> и ограничьте доступ адресом этого сервера (<code>/ip service set api address=…</code>). Нужен RouterOS 6.x или 7.x.</small>
 {% if mt_last %}<p style="margin-bottom:0">Последнее обновление: <b>{{ mt_last }}</b></p>{% endif %}
 {% if mt_err %}<p class="dn" style="margin-bottom:0">Ошибка: {{ mt_err }}</p>{% endif %}</div>
+<div class="card" style="margin-top:16px"><h3 class="h">{{ icon('scroll') }}Syslog — журнал сетевых устройств</h3>
+<p class="muted" style="margin-top:0">Приём RFC 3164 и RFC 5424 по UDP/TCP, привязка к свичам, фильтры и правила Telegram. По умолчанию приёмник выключен и сетевой порт закрыт.</p>
+<p><b>Статус:</b> {% if syslog.state == 'listening' %}<span class="pill up">{{ syslog.protocol|upper }} {{ syslog.bind }}:{{ syslog.port }}</span>{% elif syslog.state == 'disabled' %}<span class="pill unknown">Выключен</span>{% elif syslog.state == 'standby' %}<span class="pill unknown">Пауза на standby</span>{% elif syslog.state == 'error' %}<span class="pill down">Ошибка сокета</span>{% else %}<span class="pill unknown">Ожидает запуска</span>{% endif %} · <a href="{{ url_for('syslog_page') }}">Открыть журнал</a></p>
+{% if syslog.last_error %}<p class="dn">{{ syslog.last_error }}</p>{% endif %}
+<div class="grid2"><div>
+<label class="chk"><input type="checkbox" id="syslog-enabled" name="syslog_enabled" {% if s.syslog_enabled == '1' %}checked{% endif %}> Включить приём Syslog на primary</label>
+<label for="syslog-bind">IP прослушивания</label><input id="syslog-bind" name="syslog_bind" value="{{ s.syslog_bind }}" placeholder="0.0.0.0" autocomplete="off">
+<small>Укажите конкретный IP или <code>127.0.0.1</code>, чтобы не принимать сообщения на всех интерфейсах. Для IPv6 используйте <code>::</code> или адрес интерфейса.</small>
+<label for="syslog-port">Порт</label><input id="syslog-port" type="number" name="syslog_port" value="{{ s.syslog_port }}" min="1" max="65535">
+<label for="syslog-protocol">Транспорт</label><select id="syslog-protocol" name="syslog_protocol"><option value="udp" {% if s.syslog_protocol == 'udp' %}selected{% endif %}>UDP</option><option value="tcp" {% if s.syslog_protocol == 'tcp' %}selected{% endif %}>TCP</option><option value="both" {% if s.syslog_protocol == 'both' %}selected{% endif %}>UDP и TCP на одном порту</option></select>
+<small>Для порта 514 install.sh уже выдаёт <code>CAP_NET_BIND_SERVICE</code>. Firewall автоматически не изменяется: разрешите порт только для адресов источников. В HA оборудование должно отправлять Syslog на VIP.</small>
+</div><div>
+<label for="syslog-keep-days">Хранить сообщений, дней</label><input id="syslog-keep-days" type="number" name="syslog_keep_days" value="{{ s.syslog_keep_days }}" min="1" max="365">
+<label for="syslog-max-rows">Максимум строк в журнале</label><input id="syslog-max-rows" type="number" name="syslog_max_rows" value="{{ s.syslog_max_rows }}" min="1000" max="1000000" step="1000">
+<small>Очистка выполняется общим SQLite maintenance. Старые записи сверх обоих пределов удаляются; это ограничивает рост БД и размер HA-снимков.</small>
+<hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
+<label class="chk"><input type="checkbox" id="syslog-notify" name="syslog_notify" {% if s.syslog_notify == '1' %}checked{% endif %}> Отправлять важные Syslog-сообщения в Telegram</label>
+<label for="syslog-notify-level">Порог важности</label><select id="syslog-notify-level" name="syslog_notify_level">{% for value,label in [(0,'Emergency'),(1,'Alert'),(2,'Critical'),(3,'Error'),(4,'Warning'),(5,'Notice'),(6,'Info'),(7,'Debug')] %}<option value="{{ value }}" {% if s.syslog_notify_level == value|string %}selected{% endif %}>{{ value }} · {{ label }} и важнее</option>{% endfor %}</select>
+<label class="chk"><input type="checkbox" id="syslog-notify-unknown" name="syslog_notify_unknown" {% if s.syslog_notify_unknown == '1' %}checked{% endif %}> Уведомлять также о сообщениях без привязки к устройству</label>
+<label for="syslog-notify-rate">Не более уведомлений в минуту</label><input id="syslog-notify-rate" type="number" name="syslog_notify_per_min" value="{{ s.syslog_notify_per_min }}" min="1" max="60">
+<small>Одинаковые сообщения подавляются на 5 минут, а общий лимит защищает Telegram от лавины. Записи в журнал сохраняются независимо от уведомлений.</small>
+</div></div>
+<p><small><b>Безопасность:</b> классический Syslog не аутентифицирует отправителя; TCP здесь не добавляет TLS. Ограничьте источники firewall/ACL и не публикуйте порт в интернете. TCP поддерживает RFC 6587 octet-counting и newline-framing. Изменения применяются фоновой задачей без перезапуска.</small></p>
+</div>
 <div class="card" style="margin-top:16px"><h3 class="h">{{ icon('bell') }}SNMP Traps (мгновенные уведомления от свичей)</h3>
 <p class="muted" style="margin-top:0">Свичи сами присылают trap при падении/поднятии порта, перезагрузке, ошибке SNMP-аутентификации.
 Приложение слушает UDP/{{ trap_port }} и сразу алертит в Telegram — не дожидаясь следующего цикла опроса (по умолчанию 30 с).</p>

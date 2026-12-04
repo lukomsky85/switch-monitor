@@ -741,6 +741,8 @@ def prune_events():
     q("DELETE FROM port_clients WHERE last_seen<?", ((datetime.now() - timedelta(days=HIST_KEEP_DAYS)).strftime(TS_FMT),))
     q("DELETE FROM port_clients WHERE switch_id NOT IN (SELECT id FROM switches)")
     q("DELETE FROM clients WHERE updated<?", ((datetime.now() - timedelta(days=90)).strftime(TS_FMT),))
+    from .syslog import prune_syslog
+    prune_syslog()
 
 
 def _file_size(path):

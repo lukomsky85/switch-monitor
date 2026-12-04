@@ -13,6 +13,7 @@ os.environ["SECRET_KEY"] = "test-only-secret-key"
 
 from switch_monitor import bootstrap  # noqa: F401,E402
 from switch_monitor import backups, cluster, config, db, incidents, monitoring, operations, runtime, state  # noqa: E402
+from switch_monitor import syslog as syslog_service  # noqa: E402
 from switch_monitor.extensions import app  # noqa: E402
 from switch_monitor.routes import cluster as cluster_routes  # noqa: E402
 from switch_monitor.routes import main as main_routes  # noqa: E402
@@ -23,7 +24,7 @@ def isolated_db(tmp_path, monkeypatch):
     """Каждый тест получает новую БД и не трогает monitor.db разработчика."""
     path = tmp_path / "monitor-test.db"
     for module in (config, db, incidents, monitoring, cluster, cluster_routes, main_routes,
-                   operations, backups):
+                   operations, backups, syslog_service):
         monkeypatch.setattr(module, "DB_PATH", str(path), raising=False)
     backup_dir = tmp_path / "backups"
     backup_dir.mkdir()
@@ -35,6 +36,7 @@ def isolated_db(tmp_path, monkeypatch):
     state._TASKS.clear()
     monkeypatch.setattr(cluster, "_cluster_role_cache", {"role": "UNKNOWN", "ts": 0.0})
     monkeypatch.setattr(cluster, "_cluster_switchover_in_progress", False)
+    syslog_service.reset_syslog_state()
     db.init_db()
     app.config.update(TESTING=True)
     return path

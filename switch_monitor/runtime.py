@@ -8,6 +8,7 @@ from .monitoring import monitor_loop
 from .network import clients_loop, fdb_loop, trap_loop
 from .reports import daily_report_loop, tg_bot_loop
 from .state import register_task, task_snapshot, task_stopped
+from .syslog import syslog_loop
 from .updates import update_loop
 
 _background_start_lock = threading.Lock()
@@ -59,5 +60,6 @@ def start_background_threads():
         _start_task("telegram_bot", "Telegram-бот", tg_bot_loop)
         _start_task("daily_report", "Ежедневный отчёт", daily_report_loop)
         _start_task("snmp_traps", "Приём SNMP traps", trap_loop)
+        _start_task("syslog", "Приём Syslog", syslog_loop)
         _start_task("backups", "Автоматические резервные копии", backup_loop)
         _start_task("updates", "Проверка Git-обновлений", update_loop)
