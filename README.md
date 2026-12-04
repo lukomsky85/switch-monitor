@@ -2,7 +2,7 @@
 
 ### Мониторинг коммутаторов, портов и сетевых устройств с уведомлениями в Telegram
 
-**Switch Monitor** — самостоятельно размещаемая веб-панель на Python, Flask и SQLite для наблюдения за коммутаторами, серверами и другими сетевыми устройствами. Приложение объединяет ICMP/TCP/SNMP-мониторинг, контроль портов, историю MAC-адресов, интеграцию с MikroTik, журнал событий, приём Syslog RFC 3164/5424, резервное копирование и отказоустойчивую схему active-passive.
+**Switch Monitor** — самостоятельно размещаемая веб-панель на Python, Flask и SQLite для наблюдения за коммутаторами, серверами и другими сетевыми устройствами. Приложение объединяет ICMP/TCP/SNMP-мониторинг, контроль портов, историю MAC-адресов, интерактивную топологию LLDP/CDP/MAC, интеграцию с MikroTik, журнал событий, приём Syslog RFC 3164/5424, резервное копирование и отказоустойчивую схему active-passive.
 
 Подходит для небольшой офисной сети, провайдера, системного администратора и домашней лаборатории: не требует внешней СУБД, устанавливается как systemd-служба и работает через обычный браузер.
 
@@ -27,6 +27,7 @@
 - **Быстрые уведомления.** Telegram-оповещения о падении и восстановлении, перезагрузках, изменениях портов, новых и перемещённых MAC-адресах, высокой загрузке и ошибках.
 - **Понятная диагностика.** SNMP-диагностика, задержка, время последней проверки, последнее изменение состояния и полный текст ошибки доступны прямо в интерфейсе.
 - **Единый журнал событий устройств.** Необязательный primary-only Syslog-приёмник нормализует RFC 3164/5424, связывает записи с устройствами, фильтрует историю и применяет ограниченные правила Telegram-уведомлений.
+- **Карта физических связей.** LLDP/CDP подтверждают соседство, взаимные MAC-наблюдения предлагают кандидатов, а ручные связи работают даже без FDB и ifIndex. Неизвестные соседи, недоступность, инциденты, петли и нагрузка видны на адаптивной SVG-карте.
 - **Без тяжёлой инфраструктуры.** Flask, SQLite и системные утилиты; отдельные PostgreSQL, Redis или Elasticsearch не нужны.
 - **Готово к production.** Gunicorn, systemd, проверки готовности, ограничение записи на standby и автоматическое обслуживание SQLite.
 - **Резервное копирование из коробки.** Автоматические и ручные gzip-копии, проверка выбранного архива без восстановления, скачивание, восстановление и защитный снимок перед восстановлением.
@@ -87,11 +88,40 @@ GET /api/analytics/port?switch_id=<id>&if_index=<ifIndex>&period=24h|7d|30d
 GET /api/analytics/rankings?period=24h|7d|30d
 ```
 
+### Интерактивная топология сети
+
+Раздел **«Топология»** (`/topology`, на desktop — в меню **«Система»**) объединяет автоматически обнаруженные и ручные физические связи. Он не меняет смысл существующих `parent_id` и `mt_uplink`: первый по-прежнему задаёт зависимость подавления тревог, второй — привязку к порту MikroTik; ни одно из этих полей автоматически не считается доказательством физического линка.
+
+- **LLDP и CDP.** Отдельный primary-only цикл читает стандартный LLDP-MIB `lldpRemTable` и Cisco `cdpCacheTable` через существующий SNMP v1/v2c/v3 USM. Сохраняются локальный порт, chassis/device ID, удалённые имя, порт и платформа. Сопоставление с добавленными устройствами выполняется по уникальному собственному MAC, затем по точному имени/IP. Однозначно сопоставленный LLDP/CDP-сосед создаёт подтверждённую связь.
+- **Неизвестные устройства не теряются.** Если сосед не совпал с записью мониторинга, он показывается отдельным пунктирным узлом и в таблице соседей с наблюдающим устройством и портом. После добавления устройства повторный опрос может разрешить его автоматически.
+- **MAC — только кандидат.** Для пары свичей требуется взаимное и однозначное наблюдение: первый видит собственный MAC второго ровно на одном порту, второй аналогично видит MAC первого. Неполный FDB, несколько возможных портов или MAC, принадлежащий нескольким записям, не создают линию. Такая связь остаётся пунктирным кандидатом с достоверностью 75 %, пока оператор не проверит и не подтвердит её.
+- **Полный FDB вместо клиентской истории.** Инференс использует текущий `FDB_CACHE` до ограничения `HISTORY_MAX_PER_PORT`. Поэтому загруженный аплинк, который намеренно не записывается в `port_clients`, всё равно может участвовать в обнаружении. Если история MAC выключена, LLDP/CDP и ручные связи продолжают работать, а MAC-кандидаты появляются только при наличии свежего FDB-кэша текущего процесса.
+- **Ручные связи.** Оператор выбирает два устройства и задаёт ifIndex/подпись каждого порта. Для ограниченного SNMP допустим `ifIndex=0`, но тогда подпись обязательна. Ручная связь сразу подтверждена; повторный discovery не отменяет её и не затирает ручное доказательство. Удалять можно только ручные записи, автоматические доказательства остаются в журнале соседей.
+- **Интерактивная SVG-карта.** Узлы перетаскиваются, координаты сохраняются в SQLite; доступны масштабирование, автораскладка, фильтры проблем и кандидатов, выбор мышью и клавишами Enter/Space. На узлах видны down, открытые инциденты и подозрение на петлю по существующим правилам `mac_moves`. Линия показывает порты, источник, доказательства и текущую часовую нагрузку интерфейсов.
+- **Адаптивность и обновление.** На смартфоне карта использует локальную прокрутку внутри контейнера, таблицы превращаются в карточки, страница не получает горизонтального переполнения. Сводка, карта и таблицы обновляются каждые 15 секунд без перезагрузки; параллельный повторный запрос не запускается, в скрытой вкладке обновление приостанавливается.
+
+Данные хранятся в таблицах `topology_links`, `topology_neighbors` и `topology_positions`, входят в обычные backup/HA-снимки и удаляются вместе с соответствующим устройством. Наблюдение, где удалённое устройство было удалено, сохраняется уже как неизвестное. Сетевой discovery выполняется только на primary с двумя параллельными SNMP-запросами, отдельно от FDB-цикла; интервал задаётся `TOPOLOGY_REFRESH_SEC` (по умолчанию 300, минимум 60). Standby показывает последнюю реплику и отклоняет все изменения общим read-only guard. Просмотр доступен всем ролям, ручной опрос и изменения — оператору и администратору; успешные действия попадают в аудит.
+
+Аутентифицированные endpoints:
+
+```text
+GET  /api/topology
+POST /api/topology/discover
+POST /api/topology/links
+POST /api/topology/links/<id>/confirm
+POST /api/topology/links/<id>/delete
+POST /api/topology/positions
+```
+
+`POST /api/topology/links` принимает JSON `a_switch_id`, `a_if_index`, `a_port`, `b_switch_id`, `b_if_index`, `b_port`. Координаты передаются списком `positions` с `switch_id`, `x` в пределах 0–1000 и `y` в пределах 0–620. Как и остальные POST, изменения разрешены только на primary.
+
+> LLDP/CDP и MAC-инференс не заменяют проверку STP и фактической кабельной схемы. Устройства без поддерживаемых MIB, с per-VLAN SNMP view или скрытым chassis ID могут потребовать ручного добавления. Параллельные LLDP/CDP-наблюдения между одной парой устройств хранятся отдельно в таблице соседей, а на карте агрегируются в одну линию; для точного различения нескольких кабелей добавьте ручные связи с конкретными портами.
+
 ### Пользователи, роли, сессии и аудит
 
 - Веб-интерфейс использует форму входа `/login` и серверные cookie-сессии вместо обязательного постоянного Basic Auth. Для существующих API-скриптов Basic Auth сохранён, но логин и пароль проверяются уже по таблице пользователей.
 - При первой миграции, если таблица пользователей пуста, `WEB_USER` и `WEB_PASS` создают начального администратора. Пароль сразу преобразуется в **PBKDF2-HMAC-SHA256 с 600 000 итераций и случайной солью**. Повторный запуск не заменяет пользователей и их пароли значениями окружения.
-- Роль **администратор** открывает устройства, порты, настройки, пользователей, резервные копии, обновления и кластер. **Оператор** просматривает данные, принимает инциденты в работу, запускает ручной опрос и сохраняет подписи/выбор портов. **Наблюдатель** имеет только read-only доступ. Права проверяются сервером на каждом маршруте, а не только скрытием кнопок.
+- Роль **администратор** открывает устройства, порты, настройки, пользователей, резервные копии, обновления и кластер. **Оператор** просматривает данные, принимает инциденты в работу, запускает ручной опрос, сохраняет подписи/выбор портов и управляет связями/раскладкой топологии. **Наблюдатель** имеет только read-only доступ. Права проверяются сервером на каждом маршруте, а не только скрытием кнопок.
 - Session cookie `sm_session` имеет `HttpOnly` и `SameSite=Lax`; при HTTPS добавляется `Secure`. В SQLite хранится только SHA-256 токена. Сессия истекает после 12 часов бездействия и имеет абсолютный предел 7 дней. В разделе **«Учётная запись»** можно сменить пароль и завершить остальные сессии.
 - Не более 5 неудачных входов для пары логин/IP за 15 минут; ограничение можно изменить через `LOGIN_MAX_ATTEMPTS` и `LOGIN_WINDOW_MINUTES`.
 - Раздел **«Пользователи и аудит»** позволяет создавать и отключать учётные записи, назначать роли и завершать сессии. Нельзя отключить последнего администратора или снять права со своей текущей учётной записи. Отключение вместо удаления сохраняет историю действий.
@@ -276,6 +306,8 @@ gunicorn --config gunicorn.conf.py app:app
 
 Syslog-группа отдельно проверяет разбор RFC 3164/5424, NILVALUE, UTF-8 BOM и несколько structured-data элементов, управляющие символы и усечение, RFC 6587 octet-counting/newline framing и частичные TCP-кадры. Integration-проверки используют временную SQLite и реальные локальные UDP/TCP-сокеты без внешней сети: подтверждают приоритет source IP, hostname fallback, сохранение неизвестных источников, фильтры и pagination, primary-only lifecycle, закрытие сокетов на standby, live reconfiguration, ограниченную очередь, batch commit/rollback, retention и отсутствие записи в рабочую БД. Правила уведомлений проверяются на threshold, known-only, dedup, rate limit, запрет outbox до commit и сохранность журнала при сбое outbox. Веб-группа дополнительно покрывает RBAC, `no-store`, XSS, очистку журнала, аудит и валидацию настроек.
 
+Topology-группа проверяет бинарный chassis MAC и текстовые порты LLDP, CDP device ID без подмены ifIndex, взаимный MAC-инференс, отказ от неоднозначных/неполных FDB и общих MAC, идемпотентность наблюдений, неизвестных соседей, сохранность ручного подтверждения после discovery, валидацию портов/координат, нагрузку и петли в снимке, RBAC, аудит, standby read-only и очистку связей при удалении устройства. Настоящий Chromium на ширинах 390 и 1280 px дополнительно выбирает узлы/линии мышью и клавиатурой, подтверждает кандидата, создаёт ручную связь без удалённого ifIndex, сохраняет раскладку, запускает discovery через HTTP, проверяет автообновление, XSS-экранирование и отсутствие горизонтального переполнения страницы.
+
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
 
@@ -375,16 +407,18 @@ switch-monitor/
     ├── incidents.py            # жизненный цикл и история портовых инцидентов
     ├── analytics.py            # графики портов, часовые агрегаты и рейтинги
     ├── topology.py             # зависимости, maintenance и uptime
+    ├── topology_map.py         # LLDP/CDP/MAC discovery, связи и снимок карты
     ├── notifications.py        # очередь и доставка Telegram-уведомлений
     ├── reports.py              # Telegram-бот, отчёты и обнаружение петель
     ├── oui.py                  # определение производителя по OUI
     ├── presentation.py         # иконки, события и Jinja-функции
     ├── runtime.py              # однократный запуск фоновых потоков
     ├── routes/                 # веб-маршруты по предметным областям
+    ├── static/                 # адаптивные CSS/JS интерактивной топологии
     └── templates/              # файловые Jinja-шаблоны
 ```
 
-Маршруты регистрируются на общем Flask-объекте без Blueprint-префиксов: существующие URL и имена endpoint'ов сохраняются. При ручном копировании или повторном запуске установщика нужно передавать репозиторий целиком, включая каталог `switch_monitor` с подкаталогами `routes` и `templates`; одного `app.py` недостаточно.
+Маршруты регистрируются на общем Flask-объекте без Blueprint-префиксов: существующие URL и имена endpoint'ов сохраняются. При ручном копировании или повторном запуске установщика нужно передавать репозиторий целиком, включая каталог `switch_monitor` с подкаталогами `routes`, `static` и `templates`; одного `app.py` недостаточно.
 
 ## Отказоустойчивый HA-кластер
 
@@ -477,6 +511,7 @@ sudo bash install.sh slave IP_PRIMARY 8080
 | `LOGIN_MAX_ATTEMPTS` | `5` | Неудачных входов до временной блокировки |
 | `LOGIN_WINDOW_MINUTES` | `15` | Окно подсчёта неудачных входов |
 | `DB_PATH` | `monitor.db` рядом с приложением | Путь к локальной SQLite-базе |
+| `TOPOLOGY_REFRESH_SEC` | `300` | Интервал primary-only LLDP/CDP и MAC discovery; минимум 60 секунд |
 | `BACKUP_DIR` | `backups` рядом с БД | Каталог резервных копий |
 | `BACKUP_INTERVAL_HOURS` | `24` | Интервал автоматического копирования |
 | `BACKUP_KEEP_DAILY` | `7` | Количество ежедневных копий |
@@ -533,6 +568,8 @@ The responsive **Incidents** journal adds a persistent lifecycle on top of those
 
 The **Analytics** page provides 24-hour, 7-day and 30-day port history with inbound/outbound averages and peaks, separate errors and discards, link speed and confirmed link/speed changes. Detailed samples cover the last 24 hours, while compact hourly aggregates retain totals and peaks for longer periods. Interactive SVG charts include tooltips, keyboard navigation, a tabular data view and mobile layouts without external chart libraries. The summary, charts and rankings refresh in place every five seconds, with overlapping-request protection and paused updates in hidden tabs. Port rankings identify recurring errors/discards and link instability; device rankings calculate actual downtime within observed intervals and cap observation gaps so a stopped monitor is not reported as a network-wide outage. Counter resets cannot create negative deltas. Raw counters are retained for two days, hourly and link history for 30 days, and uptime samples for 35 days; existing counters are backfilled once during the automatic migration. Authenticated read-only APIs are available at `GET /api/analytics/port?switch_id=<id>&if_index=<ifIndex>&period=24h|7d|30d` and `GET /api/analytics/rankings?period=24h|7d|30d`.
 
+The responsive **Topology** page builds physical links from standard LLDP-MIB and Cisco CDP-MIB neighbors, cautious reciprocal MAC/FDB inference and manual port-to-port records. Protocol neighbors are matched by unique chassis MAC or exact device name/IP; unmatched devices remain visible as unknown nodes. MAC inference skips partial or ambiguous FDB evidence and creates only a candidate until an operator confirms it. Manual links support a port label without an ifIndex and survive subsequent discovery. The interactive SVG map provides dragging with SQLite-backed positions, zoom, automatic layout, issue/candidate filters, keyboard selection, availability, incidents, loop warnings, hourly port load and evidence details. Discovery runs only on the HA primary in a separate rate-limited thread; viewers are read-only, operators can discover and edit, and links, neighbors and positions are included in backups and HA snapshots. APIs are available under `/api/topology`, including manual links, confirmation, deletion and saved positions.
+
 The optional **Syslog** receiver is disabled by default and opens no network port until an administrator explicitly enables it. It parses RFC 3164 and RFC 5424 over UDP, TCP or both, including RFC 6587 octet-counting and newline-delimited framing. Messages are normalized, bounded and stored in SQLite batches, linked first by source IP and then by hostname/device name; unknown sources remain searchable with a NULL device association. The responsive journal supports device, severity, protocol, period and text filters, pagination, safe raw-message display and admin-only audited clearing. Separate Telegram rules provide severity thresholds, known-source-only filtering, five-minute deduplication and a global per-minute limit, with notification enqueueing only after a successful database commit. Retention is controlled by age and row count. The receiver runs only on the HA primary, closes on standby, applies listener reconfiguration live and reports counters, heartbeat and errors through **Operations** and `GET /api/syslog/status`. Classic Syslog does not authenticate senders, and the implemented TCP transport does not add TLS; restrict the configured port with firewall/ACL rules and send cluster traffic to the VIP.
 
 For production deployments, Switch Monitor includes a Gunicorn configuration and a systemd installer. Its optional active-passive HA mode uses keepalived/VRRP, a local SQLite database on each node and authenticated HTTP(S) snapshot replication — no shared NFS or sshfs database is required. Cluster-aware Git updates and rollback, readiness checks, standby read-only mode and controlled switchover help keep the monitoring service manageable and resilient.
@@ -543,7 +580,7 @@ Public HTTPS updates require no token and run without interactive Git prompts. B
 
 A single node can become the cluster primary from **Settings → Cluster**. The setup form accepts a free VIP, prefix length, network interface and optional standby IP. A root-owned helper registered by the installer performs the system changes; the web application only submits a validated JSON request and never receives the generated cluster secrets. Existing installations must rerun the updated installer once in `single` mode with their current port to register this helper before the button becomes available.
 
-**Project structure:** `app.py` remains the compatible entry point, while the `switch_monitor` package separates configuration, SQLite, authentication, HA, backups, Git updates, SNMP, network integrations, monitoring, Syslog, notifications, reports and runtime startup. Web handlers live in `switch_monitor/routes/`, and Jinja templates live in `switch_monitor/templates/`. Routes share one Flask object without Blueprint prefixes, preserving existing URLs and endpoint names. Copy or install the whole repository, including the package and both subdirectories; `app.py` alone is no longer sufficient.
+**Project structure:** `app.py` remains the compatible entry point, while the `switch_monitor` package separates configuration, SQLite, authentication, HA, backups, Git updates, SNMP, network integrations, monitoring, Syslog, notifications, reports and runtime startup. Web handlers live in `switch_monitor/routes/`, Jinja templates live in `switch_monitor/templates/`, and topology browser assets live in `switch_monitor/static/`. Routes share one Flask object without Blueprint prefixes, preserving existing URLs and endpoint names. Copy or install the whole repository, including the package and all three subdirectories; `app.py` alone is no longer sufficient.
 
 **Tests and CI:** install `requirements-dev.txt` and run `python -m pytest -q`, or select `-m 'not browser'` / `-m browser`. Each test uses a temporary SQLite database and backup directory. The suite covers migrations, SNMP deltas, incidents, authenticated APIs, HA snapshot integrity, RBAC, session expiry, login throttling, secret redaction, operational diagnostics, backup verification without restore and real Chromium login/logout, responsive layouts and manual database checks. Syslog tests cover both message formats, TCP framing, local UDP/TCP receive, primary-only lifecycle, batch rollback, bounded queues, retention, mapping, filters, notification rules, XSS and settings validation. Reproducible synthetic benchmarks are provided for scalability and Syslog parser/SQLite workloads. GitHub Actions runs both test groups on every push and pull request.
 

@@ -36,7 +36,7 @@ def security_headers(response):
             "login", "account", "users_page", "audit_page", "operations_page",
             "api_operations_status", "api_database_check", "edit", "ports_diag",
             "syslog_page", "api_syslog_status", "config_export", "config_import",
-            "healthz", "healthz_live", "healthz_ready"):
+            "healthz", "healthz_live", "healthz_ready", "topology_page", "api_topology"):
         response.headers["Cache-Control"] = "no-store"
     return response
 

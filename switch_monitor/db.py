@@ -202,6 +202,50 @@ def init_db():
         ts TEXT, switch_id INTEGER, mac TEXT, if_index INTEGER, vlan INTEGER
     );
     CREATE INDEX IF NOT EXISTS mac_moves_sm ON mac_moves(switch_id, mac, ts);
+    CREATE TABLE IF NOT EXISTS topology_links(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        a_switch_id INTEGER NOT NULL,
+        a_if_index INTEGER NOT NULL DEFAULT 0,
+        a_port TEXT NOT NULL DEFAULT '',
+        b_switch_id INTEGER NOT NULL,
+        b_if_index INTEGER NOT NULL DEFAULT 0,
+        b_port TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL CHECK(source IN ('manual','lldp','cdp','mac')),
+        status TEXT NOT NULL DEFAULT 'candidate' CHECK(status IN ('candidate','confirmed')),
+        confidence INTEGER NOT NULL DEFAULT 0,
+        evidence TEXT NOT NULL DEFAULT '',
+        dedup_key TEXT NOT NULL UNIQUE,
+        first_seen TEXT NOT NULL,
+        last_seen TEXT NOT NULL,
+        confirmed_by TEXT NOT NULL DEFAULT '',
+        confirmed_at TEXT,
+        CHECK(a_switch_id < b_switch_id)
+    );
+    CREATE INDEX IF NOT EXISTS topology_links_pair
+        ON topology_links(a_switch_id, b_switch_id, status);
+    CREATE TABLE IF NOT EXISTS topology_neighbors(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        switch_id INTEGER NOT NULL,
+        if_index INTEGER NOT NULL DEFAULT 0,
+        local_port TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL CHECK(source IN ('lldp','cdp')),
+        remote_id TEXT NOT NULL DEFAULT '',
+        remote_name TEXT NOT NULL DEFAULT '',
+        remote_port TEXT NOT NULL DEFAULT '',
+        remote_platform TEXT NOT NULL DEFAULT '',
+        remote_switch_id INTEGER,
+        first_seen TEXT NOT NULL,
+        last_seen TEXT NOT NULL,
+        UNIQUE(switch_id, if_index, source, remote_id, remote_port)
+    );
+    CREATE INDEX IF NOT EXISTS topology_neighbors_remote
+        ON topology_neighbors(remote_switch_id, last_seen);
+    CREATE TABLE IF NOT EXISTS topology_positions(
+        switch_id INTEGER PRIMARY KEY,
+        x REAL NOT NULL,
+        y REAL NOT NULL,
+        updated TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS uptime_log(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         switch_id INTEGER, ts TEXT, ok INTEGER, latency_ms INTEGER

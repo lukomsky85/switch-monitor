@@ -1,0 +1,550 @@
+"""Физическая топология: LLDP/CDP, осторожный MAC-инференс и ручные связи.
+
+Существующий topology.py отвечает за parent-зависимости тревог. Этот модуль не
+меняет их смысл и не считает parent_id/mt_uplink доказательством физического линка.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from itertools import combinations
+import json
+import re
+import sqlite3
+import threading
+import time
+
+from . import db
+from .cluster import cluster_am_i_primary
+from .config import MAX_IF_INDEX, TOPOLOGY_REFRESH, TS_FMT
+from .network import FDB_CACHE, SW_MACS
+from .snmp import SnmpError, snmp_walk_cols_for
+from .state import task_heartbeat
+
+LLDP_REMOTE = "1.0.8802.1.1.2.1.4.1.1"
+CDP_CACHE = "1.3.6.1.4.1.9.9.23.1.2.1.1"
+TOPOLOGY_SOURCES = {"manual", "lldp", "cdp", "mac"}
+_DISCOVERY_LOCK = threading.Lock()
+_DISCOVERY = {
+    "running": False, "last_run": "", "last_error": "", "duration_ms": 0,
+    "neighbors": 0, "links": 0, "unknown": 0, "devices": 0,
+}
+
+
+def _clean(value, limit=160):
+    return " ".join(str(value or "").split())[:limit]
+
+
+def normalize_mac(value):
+    """Возвращает AA:BB:CC:DD:EE:FF для текстового или шестибайтового MAC."""
+    raw = getattr(value, "raw", None)
+    if raw is not None and len(raw) == 6:
+        return ":".join(f"{x:02X}" for x in raw)
+    text = str(value or "").strip()
+    compact = re.sub(r"[^0-9A-Fa-f]", "", text)
+    if len(compact) != 12:
+        return ""
+    return ":".join(compact[i:i + 2].upper() for i in range(0, 12, 2))
+
+
+def _remote_identity(value, subtype=0):
+    mac = normalize_mac(value)
+    if mac:
+        return mac
+    raw = getattr(value, "raw", None)
+    # LLDP networkAddress: первый октет обычно задаёт AddressFamilyNumber.
+    if int(subtype or 0) == 5 and raw is not None and len(raw) in (4, 5):
+        address = raw[-4:]
+        return ".".join(str(x) for x in address)
+    return _clean(value, 200)
+
+
+def parse_lldp(rows):
+    """Разбирает один обход lldpRemTable в независимые наблюдения соседей."""
+    records = {}
+    for suffix, values in rows.items():
+        parts = suffix.split(".")
+        if len(parts) < 4 or not parts[0].isdigit():
+            continue
+        column = int(parts[0])
+        index = ".".join(parts[1:])
+        records.setdefault(index, {})[column] = values[0] if values else None
+    result = []
+    for index, item in records.items():
+        parts = index.split(".")
+        if len(parts) < 3 or not parts[-2].isdigit():
+            continue
+        local_if = int(parts[-2])
+        if not 0 < local_if <= MAX_IF_INDEX:
+            continue
+        chassis = _remote_identity(item.get(5), item.get(4, 0))
+        remote_port = _remote_identity(item.get(7), item.get(6, 0))
+        if not chassis and not item.get(9) and not remote_port:
+            continue
+        result.append({
+            "if_index": local_if, "local_port": f"LLDP #{local_if}",
+            "source": "lldp", "remote_id": chassis or _clean(item.get(9), 200),
+            "remote_name": _clean(item.get(9)), "remote_port": remote_port,
+            "remote_platform": _clean(item.get(10), 240),
+        })
+    return result
+
+
+def parse_cdp(rows):
+    """Разбирает cdpCacheTable; DeviceId и DevicePort не считаются ifIndex."""
+    records = {}
+    for suffix, values in rows.items():
+        parts = suffix.split(".")
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        records.setdefault(".".join(parts[1:]), {})[int(parts[0])] = values[0] if values else None
+    result = []
+    for index, item in records.items():
+        parts = index.split(".")
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        local_if = int(parts[0])
+        if not 0 < local_if <= MAX_IF_INDEX:
+            continue
+        device_id = _clean(item.get(6), 200)
+        remote_port = _clean(item.get(7), 200)
+        if not device_id and not remote_port:
+            continue
+        result.append({
+            "if_index": local_if, "local_port": f"CDP #{local_if}",
+            "source": "cdp", "remote_id": device_id, "remote_name": device_id,
+            "remote_port": remote_port, "remote_platform": _clean(item.get(8), 240),
+        })
+    return result
+
+
+def _unique_identities(identities):
+    owners = {}
+    for sid, macs in identities.items():
+        for mac in macs:
+            normalized = normalize_mac(mac)
+            if normalized:
+                owners.setdefault(normalized, set()).add(int(sid))
+    return {mac: next(iter(sids)) for mac, sids in owners.items() if len(sids) == 1}
+
+
+def infer_mac_links(snapshots, identities):
+    """Только взаимное однозначное совпадение собственных MAC на двух свичах.
+
+    Несколько портов с MAC соседа, неполный FDB и MAC, принадлежащий нескольким
+    записям, не становятся линком: такие случаи требуют LLDP/CDP или ручной связи.
+    """
+    unique_owner = _unique_identities(identities)
+    target_macs = {}
+    for mac, sid in unique_owner.items():
+        target_macs.setdefault(sid, set()).add(mac)
+    result = []
+    for a_sid, b_sid in combinations(sorted(snapshots), 2):
+        a_fdb, b_fdb = snapshots[a_sid], snapshots[b_sid]
+        if a_fdb.get("partial") or b_fdb.get("partial"):
+            continue
+        wanted_b, wanted_a = target_macs.get(b_sid, set()), target_macs.get(a_sid, set())
+        if not wanted_b or not wanted_a:
+            continue
+        a_hits, b_hits = {}, {}
+        for ifx, items in (a_fdb.get("ports") or {}).items():
+            hits = {normalize_mac(mac) for mac, _vlan in items} & wanted_b
+            if hits and int(ifx) > 0:
+                a_hits[int(ifx)] = hits
+        for ifx, items in (b_fdb.get("ports") or {}).items():
+            hits = {normalize_mac(mac) for mac, _vlan in items} & wanted_a
+            if hits and int(ifx) > 0:
+                b_hits[int(ifx)] = hits
+        if len(a_hits) != 1 or len(b_hits) != 1:
+            continue
+        a_if, b_if = next(iter(a_hits)), next(iter(b_hits))
+        result.append({
+            "a_switch_id": a_sid, "a_if_index": a_if, "a_port": f"#{a_if}",
+            "b_switch_id": b_sid, "b_if_index": b_if, "b_port": f"#{b_if}",
+            "source": "mac", "status": "candidate", "confidence": 75,
+            "evidence": (f"Взаимно: {a_sid} видит MAC соседа на #{a_if} "
+                         f"({len(a_hits[a_if])}); {b_sid} — на #{b_if} ({len(b_hits[b_if])})."),
+        })
+    return result
+
+
+def _resolver(switches, identities):
+    names, macs = {}, {}
+    for sw in switches:
+        for value in (sw["name"], sw["ip"]):
+            key = _clean(value, 200).casefold()
+            if key:
+                names.setdefault(key, set()).add(sw["id"])
+    for mac, sid in _unique_identities(identities).items():
+        macs[mac] = sid
+    return names, macs
+
+
+def _resolve_remote(observation, names, macs):
+    remote_id = observation.get("remote_id", "")
+    mac = normalize_mac(remote_id)
+    if mac in macs and macs[mac] != observation["switch_id"]:
+        return macs[mac]
+    candidates = set()
+    for value in (observation.get("remote_name"), remote_id):
+        key = _clean(value, 200).casefold()
+        if key:
+            candidates.update(names.get(key, set()))
+    candidates.discard(observation["switch_id"])
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def _canonical(a_sid, a_if, a_port, b_sid, b_if, b_port):
+    a_sid, b_sid = int(a_sid), int(b_sid)
+    if a_sid == b_sid:
+        raise ValueError("Связь должна соединять два разных устройства")
+    if a_sid > b_sid:
+        return b_sid, int(b_if), _clean(b_port), a_sid, int(a_if), _clean(a_port)
+    return a_sid, int(a_if), _clean(a_port), b_sid, int(b_if), _clean(b_port)
+
+
+def _dedup_key(source, a_sid, a_if, a_port, b_sid, b_if, b_port):
+    if source in ("lldp", "cdp"):
+        # Протокол не всегда сообщает удалённый ifIndex. Одна линия на пару
+        # устройств; все параллельные наблюдения остаются в topology_neighbors.
+        return f"{source}:{a_sid}:{b_sid}"
+    if a_if > 0 and b_if > 0:
+        return f"{source}:{a_sid}:{a_if}:{b_sid}:{b_if}"
+    left = f"{a_if}:{a_port.casefold()}"
+    right = f"{b_if}:{b_port.casefold()}"
+    return f"{source}:{a_sid}:{left}:{b_sid}:{right}"
+
+
+def _upsert_link(connection, item, ts):
+    a_sid, a_if, a_port, b_sid, b_if, b_port = _canonical(
+        item["a_switch_id"], item.get("a_if_index", 0), item.get("a_port", ""),
+        item["b_switch_id"], item.get("b_if_index", 0), item.get("b_port", ""))
+    source = item["source"]
+    key = _dedup_key(source, a_sid, a_if, a_port, b_sid, b_if, b_port)
+    status = item.get("status", "candidate")
+    confirmed_by = _clean(item.get("confirmed_by"), 64) if status == "confirmed" else ""
+    confirmed_at = ts if status == "confirmed" else None
+    connection.execute("""
+        INSERT INTO topology_links(a_switch_id,a_if_index,a_port,b_switch_id,b_if_index,b_port,
+            source,status,confidence,evidence,dedup_key,first_seen,last_seen,confirmed_by,confirmed_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(dedup_key) DO UPDATE SET
+            last_seen=excluded.last_seen,
+            evidence=CASE WHEN topology_links.source='manual' THEN topology_links.evidence
+                          ELSE excluded.evidence END,
+            confidence=MAX(topology_links.confidence,excluded.confidence),
+            status=CASE WHEN topology_links.status='confirmed' OR topology_links.source='manual'
+                        THEN 'confirmed' ELSE excluded.status END,
+            confirmed_by=CASE WHEN topology_links.confirmed_by<>'' THEN topology_links.confirmed_by
+                              ELSE excluded.confirmed_by END,
+            confirmed_at=COALESCE(topology_links.confirmed_at,excluded.confirmed_at)
+    """, (a_sid, a_if, a_port, b_sid, b_if, b_port, source, status,
+          max(0, min(100, int(item.get("confidence", 0)))), _clean(item.get("evidence"), 800),
+          key, ts, ts, confirmed_by, confirmed_at))
+
+
+def _store_discovery(observations, mac_links, ts):
+    connection = sqlite3.connect(db.DB_PATH, timeout=15)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        for item in observations:
+            connection.execute("""
+                INSERT INTO topology_neighbors(switch_id,if_index,local_port,source,remote_id,
+                    remote_name,remote_port,remote_platform,remote_switch_id,first_seen,last_seen)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(switch_id,if_index,source,remote_id,remote_port) DO UPDATE SET
+                    local_port=excluded.local_port,remote_name=excluded.remote_name,
+                    remote_platform=excluded.remote_platform,remote_switch_id=excluded.remote_switch_id,
+                    last_seen=excluded.last_seen
+            """, (item["switch_id"], item["if_index"], item["local_port"], item["source"],
+                  item["remote_id"], item["remote_name"], item["remote_port"],
+                  item["remote_platform"], item.get("remote_switch_id"), ts, ts))
+            if item.get("remote_switch_id") and item["remote_switch_id"] != item["switch_id"]:
+                _upsert_link(connection, {
+                    "a_switch_id": item["switch_id"], "a_if_index": item["if_index"],
+                    "a_port": item["local_port"], "b_switch_id": item["remote_switch_id"],
+                    "b_if_index": 0, "b_port": item["remote_port"], "source": item["source"],
+                    "status": "confirmed", "confidence": 100,
+                    "confirmed_by": item["source"].upper(),
+                    "evidence": (f"{item['source'].upper()}: {item['remote_name'] or item['remote_id']}; "
+                                 f"удалённый порт {item['remote_port'] or 'не указан'}."),
+                }, ts)
+        for item in mac_links:
+            _upsert_link(connection, item, ts)
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def discover_topology():
+    """Один primary-only проход; одновременный ручной/фоновый запуск не допускается."""
+    if not cluster_am_i_primary():
+        raise RuntimeError("Обнаружение топологии выполняется только на primary")
+    if not _DISCOVERY_LOCK.acquire(blocking=False):
+        raise RuntimeError("Обнаружение топологии уже выполняется")
+    started = time.monotonic()
+    _DISCOVERY.update(running=True, last_error="")
+    observations, errors = [], []
+    try:
+        switches = [dict(r) for r in db.q(
+            "SELECT * FROM switches WHERE enabled=1 AND check_type='snmp' AND status!='down' ORDER BY id")]
+        all_switches = [dict(r) for r in db.q("SELECT * FROM switches ORDER BY id")]
+        identities = {sw["id"]: set(SW_MACS.get(sw["id"], set())) for sw in all_switches}
+        names, macs = _resolver(all_switches, identities)
+        labels = {(r["switch_id"], r["if_index"]): r["label"] for r in db.q(
+            "SELECT switch_id,if_index,label FROM port_labels")}
+        states = {}
+        for sw in all_switches:
+            try:
+                states[sw["id"]] = json.loads(sw.get("port_state") or "{}")
+            except (TypeError, ValueError):
+                states[sw["id"]] = {}
+
+        def one(sw):
+            found = []
+            for source, base, parser in (("lldp", LLDP_REMOTE, parse_lldp), ("cdp", CDP_CACHE, parse_cdp)):
+                try:
+                    rows, partial = snmp_walk_cols_for(sw, [base], max_rows=1500, deadline=6)
+                    if partial:
+                        errors.append(f"{sw['name']}: {source.upper()} обрезан по лимиту/времени")
+                    for item in parser(rows):
+                        item["switch_id"] = sw["id"]
+                        state = states.get(sw["id"], {}).get(str(item["if_index"]), {})
+                        item["local_port"] = (labels.get((sw["id"], item["if_index"]))
+                                               or state.get("descr") or f"#{item['if_index']}")
+                        item["remote_switch_id"] = _resolve_remote(item, names, macs)
+                        found.append(item)
+                except (SnmpError, ValueError, TypeError) as exc:
+                    errors.append(f"{sw['name']}: {source.upper()}: {_clean(exc, 180)}")
+            return found
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for found in pool.map(one, switches):
+                observations.extend(found)
+        snapshots = {sid: hit[1] for sid, hit in list(FDB_CACHE.items())
+                     if hit and isinstance(hit[1], dict)}
+        mac_links = infer_mac_links(snapshots, identities)
+        ts = db.now()
+        _store_discovery(observations, mac_links, ts)
+        unknown = sum(item.get("remote_switch_id") is None for item in observations)
+        _DISCOVERY.update(
+            running=False, last_run=ts, last_error="; ".join(errors[-4:])[:800],
+            duration_ms=round((time.monotonic() - started) * 1000),
+            neighbors=len(observations), links=len(mac_links) + sum(
+                item.get("remote_switch_id") is not None for item in observations),
+            unknown=unknown, devices=len(switches))
+        return dict(_DISCOVERY)
+    except Exception as exc:
+        _DISCOVERY.update(running=False, last_error=_clean(exc, 800),
+                          duration_ms=round((time.monotonic() - started) * 1000))
+        raise
+    finally:
+        _DISCOVERY["running"] = False
+        _DISCOVERY_LOCK.release()
+
+
+def discovery_status():
+    return dict(_DISCOVERY)
+
+
+def _validate_endpoint(switch_id, if_index=0, port=""):
+    switch_id, if_index = int(switch_id), int(if_index or 0)
+    if switch_id <= 0 or not 0 <= if_index <= MAX_IF_INDEX:
+        raise ValueError("Некорректное устройство или ifIndex")
+    if not db.q("SELECT id FROM switches WHERE id=?", (switch_id,), one=True):
+        raise ValueError(f"Устройство #{switch_id} не найдено")
+    port = _clean(port, 160)
+    if if_index == 0 and not port:
+        raise ValueError("Для устройства без ifIndex укажите подпись порта")
+    return switch_id, if_index, port
+
+
+def add_manual_link(a_switch_id, a_if_index, a_port, b_switch_id, b_if_index, b_port, actor):
+    a_switch_id, a_if_index, a_port = _validate_endpoint(a_switch_id, a_if_index, a_port)
+    b_switch_id, b_if_index, b_port = _validate_endpoint(b_switch_id, b_if_index, b_port)
+    values = _canonical(a_switch_id, a_if_index, a_port, b_switch_id, b_if_index, b_port)
+    ts = db.now()
+    connection = sqlite3.connect(db.DB_PATH, timeout=10)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = connection.execute("""
+            SELECT id FROM topology_links
+            WHERE a_switch_id=? AND a_if_index=? AND b_switch_id=? AND b_if_index=?
+            ORDER BY id LIMIT 1
+        """, (values[0], values[1], values[3], values[4])).fetchone()
+        if existing:
+            connection.execute("""
+                UPDATE topology_links SET a_port=?,b_port=?,source='manual',status='confirmed',
+                    confidence=100,evidence='Связь добавлена или подтверждена вручную.',
+                    last_seen=?,confirmed_by=?,confirmed_at=? WHERE id=?
+            """, (values[2], values[5], ts, _clean(actor, 64), ts, existing[0]))
+            link_id = existing[0]
+        else:
+            item = dict(zip(("a_switch_id", "a_if_index", "a_port", "b_switch_id",
+                             "b_if_index", "b_port"), values))
+            item.update(source="manual", status="confirmed", confidence=100,
+                        confirmed_by=actor, evidence="Связь добавлена вручную.")
+            _upsert_link(connection, item, ts)
+            link_id = connection.execute("SELECT last_insert_rowid()").fetchone()[0]
+        connection.commit()
+        return int(link_id)
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def confirm_link(link_id, actor):
+    db.q("UPDATE topology_links SET status='confirmed',confirmed_by=?,confirmed_at=?,"
+         "confidence=MAX(confidence,90) WHERE id=?", (_clean(actor, 64), db.now(), int(link_id)))
+    return db.q("SELECT id FROM topology_links WHERE id=? AND status='confirmed'",
+                (int(link_id),), one=True) is not None
+
+
+def delete_manual_link(link_id):
+    item = db.q("SELECT id,source FROM topology_links WHERE id=?", (int(link_id),), one=True)
+    if not item:
+        return None
+    if item["source"] != "manual":
+        return False
+    db.q("DELETE FROM topology_links WHERE id=?", (int(link_id),))
+    return True
+
+
+def save_positions(positions, limit=500):
+    if not isinstance(positions, list) or len(positions) > limit:
+        raise ValueError("Некорректный список координат")
+    known = {r["id"] for r in db.q("SELECT id FROM switches")}
+    values, ts = [], db.now()
+    for item in positions:
+        try:
+            sid, x, y = int(item["switch_id"]), float(item["x"]), float(item["y"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Некорректные координаты узла") from exc
+        if sid not in known or not (0 <= x <= 1000 and 0 <= y <= 620):
+            raise ValueError("Координаты вне поля карты или устройство не найдено")
+        values.append((sid, x, y, ts))
+    connection = sqlite3.connect(db.DB_PATH, timeout=10)
+    try:
+        connection.executemany("""
+            INSERT INTO topology_positions(switch_id,x,y,updated) VALUES(?,?,?,?)
+            ON CONFLICT(switch_id) DO UPDATE SET x=excluded.x,y=excluded.y,updated=excluded.updated
+        """, values)
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+    return len(values)
+
+
+def _port_metadata(switches):
+    labels = {(r["switch_id"], r["if_index"]): r["label"] for r in db.q(
+        "SELECT switch_id,if_index,label FROM port_labels")}
+    states = {}
+    for sw in switches:
+        try:
+            states[sw["id"]] = json.loads(sw["port_state"] or "{}")
+        except (TypeError, ValueError):
+            states[sw["id"]] = {}
+    return labels, states
+
+
+def _current_loads():
+    """Один запрос к текущему часовому агрегату вместо N+1 по линиям."""
+    hour = datetime.now().replace(minute=0, second=0, microsecond=0).strftime(TS_FMT)
+    rows = db.q("SELECT * FROM port_hourly WHERE hour=?", (hour,))
+    result = {}
+    for row in rows:
+        samples, speed = int(row["samples"] or 0), int(row["speed_bps"] or 0)
+        if not samples or speed <= 0 or max(row["in_bps_max"], row["out_bps_max"]) > speed * 1.10:
+            continue
+        in_avg, out_avg = row["in_bps_sum"] / samples, row["out_bps_sum"] / samples
+        result[(row["switch_id"], row["if_index"])] = {
+            "load_pct": round(max(in_avg, out_avg) * 100 / speed, 1),
+            "in_bps": round(in_avg, 1), "out_bps": round(out_avg, 1), "speed_bps": speed,
+        }
+    return result
+
+
+def _loop_switches():
+    settings = db.get_settings()
+    if settings.get("loop_detect") != "1":
+        return set()
+    try:
+        window = max(5, int(settings.get("loop_window_min", "60") or 60))
+        jumps = max(2, int(settings.get("loop_jumps", "4") or 4))
+    except (TypeError, ValueError):
+        window, jumps = 60, 4
+    since = (datetime.now() - timedelta(minutes=window)).strftime(TS_FMT)
+    return {r["switch_id"] for r in db.q("""
+        SELECT switch_id FROM mac_moves WHERE ts>=?
+        GROUP BY switch_id,mac HAVING COUNT(DISTINCT if_index)>=2 AND COUNT(*)>=?
+    """, (since, jumps))}
+
+
+def topology_snapshot():
+    switches = [dict(r) for r in db.q("""
+        SELECT id,name,ip,check_type,enabled,status,last_check,last_latency_ms,
+               maintenance_until,watch_ports,port_state FROM switches ORDER BY name,id
+    """)]
+    positions = {r["switch_id"]: (r["x"], r["y"]) for r in db.q("SELECT * FROM topology_positions")}
+    incidents = {r["switch_id"]: r["n"] for r in db.q(
+        "SELECT switch_id,COUNT(*) n FROM port_incidents WHERE status<>'resolved' GROUP BY switch_id")}
+    loops = _loop_switches()
+    nodes = []
+    for sw in switches:
+        nodes.append({
+            "id": sw["id"], "name": sw["name"], "ip": sw["ip"], "check_type": sw["check_type"],
+            "enabled": bool(sw["enabled"]), "status": sw["status"],
+            "last_check": sw["last_check"], "latency_ms": sw["last_latency_ms"],
+            "maintenance": bool(sw["maintenance_until"] and sw["maintenance_until"] > db.now()),
+            "incidents": incidents.get(sw["id"], 0), "loop": sw["id"] in loops,
+            "x": positions.get(sw["id"], (None, None))[0],
+            "y": positions.get(sw["id"], (None, None))[1],
+        })
+    labels, states = _port_metadata(switches)
+    loads = _current_loads()
+    links = []
+    for row in db.q("SELECT * FROM topology_links ORDER BY id"):
+        item = dict(row)
+        for prefix in ("a", "b"):
+            sid, ifx = item[f"{prefix}_switch_id"], item[f"{prefix}_if_index"]
+            state = states.get(sid, {}).get(str(ifx), {}) if ifx else {}
+            item[f"{prefix}_port"] = (labels.get((sid, ifx)) or item[f"{prefix}_port"]
+                                      or state.get("descr") or (f"#{ifx}" if ifx else "Не указан"))
+            item[f"{prefix}_state"] = state.get("state", "unknown")
+            item[f"{prefix}_traffic"] = loads.get((sid, ifx))
+        links.append(item)
+    neighbors = [dict(r) for r in db.q("""
+        SELECT n.*,s.name observer_name,s.ip observer_ip,t.name remote_switch_name
+        FROM topology_neighbors n
+        JOIN switches s ON s.id=n.switch_id
+        LEFT JOIN switches t ON t.id=n.remote_switch_id
+        ORDER BY n.last_seen DESC,n.id DESC LIMIT 500
+    """)]
+    counts = {
+        "devices": len(nodes), "down": sum(n["status"] == "down" and n["enabled"] for n in nodes),
+        "links": len(links), "confirmed": sum(x["status"] == "confirmed" for x in links),
+        "candidates": sum(x["status"] == "candidate" for x in links),
+        "unknown": sum(n["remote_switch_id"] is None for n in neighbors), "loops": len(loops),
+    }
+    return {"nodes": nodes, "links": links, "neighbors": neighbors,
+            "counts": counts, "discovery": discovery_status(), "generated": db.now()}
+
+
+def topology_loop():
+    """Независимый редкий SNMP-цикл, чтобы LLDP/CDP не тормозили FDB и мониторинг."""
+    time.sleep(20)
+    while True:
+        task_heartbeat("topology")
+        try:
+            if cluster_am_i_primary():
+                discover_topology()
+        except Exception as exc:  # noqa: BLE001 — heartbeat сохраняет ошибку, цикл продолжается
+            task_heartbeat("topology", str(exc))
+            print("topology error:", exc)
+        time.sleep(TOPOLOGY_REFRESH)

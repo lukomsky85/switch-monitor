@@ -15,6 +15,7 @@ ICONS = {
     "clock": '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
     "pause-circle": '<circle cx="12" cy="12" r="10"/><path d="M10 15V9M14 15V9"/>',
     "activity": '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+    "topology": '<circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><path d="M10.7 7.6L6.3 16.4M13.3 7.6l4.4 8.8M8 19h8"/>',
     "plug": '<path d="M12 22v-5M9 8V2M15 8V2M18 8v5a4 4 0 01-4 4h-4a4 4 0 01-4-4V8z"/>',
     "gauge": '<path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1117.32 0"/>',
     "refresh": '<path d="M21 12a9 9 0 11-3-6.7L21 8"/><path d="M21 3v5h-5"/>',

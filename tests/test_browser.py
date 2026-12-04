@@ -378,7 +378,7 @@ def test_header_navigation_is_ordered_and_system_menu_is_keyboard_accessible(
         utility_links = page.locator("header nav > .nav-utility")
         if width == 390:
             assert system_menu.is_hidden()
-            assert utility_links.count() == 4
+            assert utility_links.count() == 5
             assert page.locator("header nav > a:not(.nav-utility)").count() == 6
             page.locator('header nav > a[aria-label="Syslog"]').click()
             page.wait_for_load_state("networkidle")
@@ -389,7 +389,7 @@ def test_header_navigation_is_ordered_and_system_menu_is_keyboard_accessible(
             assert system_menu.is_visible()
             assert page.locator("header nav > .nav-utility:visible").count() == 0
             assert page.locator("header nav > a:not(.nav-utility)").count() == 6
-            assert page.locator(".nav-pop a").count() == 4
+            assert page.locator(".nav-pop a").count() == 5
             layout = page.evaluate("""() => {
                 const nav = document.querySelector('header nav');
                 const items = [...document.querySelectorAll(
@@ -436,5 +436,87 @@ def test_header_navigation_is_ordered_and_system_menu_is_keyboard_accessible(
             page.locator("main").click()
             assert system_menu.get_attribute("open") is None
         assert errors == []
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_topology_map_interactions_manual_confirmation_and_responsive_layout(
+        browser, live_server, switch_factory, monkeypatch, width):
+    from switch_monitor import topology_map
+    from switch_monitor.db import q
+
+    first = switch_factory(name="Browser Core", ip="192.0.2.61", status="up",
+                           port_state=json.dumps({"24": {"state": "up", "descr": "Gi1/0/24"}}))
+    second = switch_factory(name="Browser Access", ip="192.0.2.62", status="up")
+    link_id = topology_map.add_manual_link(first["id"], 24, "", second["id"], 8, "", "seed")
+    q("UPDATE topology_links SET source='mac',status='candidate',confirmed_by='',confirmed_at=NULL,"
+      "confidence=75 WHERE id=?", (link_id,))
+    ts = datetime.now().strftime(TS_FMT)
+    q("INSERT INTO topology_neighbors(switch_id,if_index,local_port,source,remote_id,remote_name,"
+      "remote_port,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?,?)",
+      (second["id"], 8, "Gi1/0/8", "lldp", "unknown-chassis", "Unknown <script>neighbor",
+       "Port 1", ts, ts))
+    monkeypatch.setattr(topology_map, "snmp_walk_cols_for", lambda *args, **kwargs: ({}, False))
+
+    context = browser.new_context(viewport={"width": width, "height": 950})
+    page = context.new_page()
+    errors, api_requests = [], []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("request", lambda request: api_requests.append(request.url) if request.url.endswith("/api/topology") else None)
+    try:
+        page.goto(f"{live_server}/login")
+        page.get_by_label("Логин").fill("tester")
+        page.get_by_label("Пароль", exact=True).fill("test-password")
+        page.get_by_role("button", name="Войти").click()
+        page.wait_for_load_state("networkidle")
+        page.goto(f"{live_server}/topology", wait_until="networkidle")
+        assert page.locator(".topology-node").count() == 3
+        assert page.locator(".topology-edge").count() == 2
+        assert page.locator("#metricCandidates").inner_text() == "1"
+        assert page.locator("#metricUnknown").inner_text() == "1"
+        assert page.evaluate("document.documentElement.scrollWidth") == width
+
+        page.locator(f'[data-node="s:{first["id"]}"]').click()
+        assert "Browser Core" in page.locator("#topologyInspector").inner_text()
+        page.locator(".topology-edge").first.focus()
+        page.keyboard.press("Enter")
+        assert "MAC-кандидат" in page.locator("#topologyInspector").inner_text()
+        assert "Unknown <script>neighbor" in page.locator("#topologyNeighborsBody").inner_text()
+        assert page.locator("#topologyNeighborsBody script").count() == 0
+
+        page.locator('[data-filter="candidates"]').click()
+        assert page.locator(".topology-edge").count() == 1
+        page.locator('[data-filter="all"]').click()
+        with page.expect_response(lambda response: f"/api/topology/links/{link_id}/confirm" in response.url):
+            page.locator(f'#topologyLinksBody [data-link-action="confirm"][data-link-id="{link_id}"]').click()
+        page.wait_for_function("document.querySelector('#metricCandidates').textContent === '0'")
+        assert q("SELECT status,confirmed_by FROM topology_links WHERE id=?", (link_id,), one=True)[0] == "confirmed"
+
+        page.locator("#manualLinkPanel > summary").click()
+        page.locator("#aSwitch").select_option(str(first["id"]))
+        page.locator("#aIf").fill("23")
+        page.locator("#bSwitch").select_option(str(second["id"]))
+        page.locator("#bIf").fill("0")
+        page.locator("#bPort").fill("Ручной аплинк")
+        with page.expect_response(lambda response: response.url.endswith("/api/topology/links") and response.request.method == "POST"):
+            page.locator("#manualLinkForm button[type=submit]").click()
+        page.wait_for_function("document.querySelectorAll('#topologyLinksBody tr').length === 2")
+        assert q("SELECT COUNT(*) n FROM topology_links WHERE source='manual'", one=True)["n"] == 1
+
+        with page.expect_response(lambda response: response.url.endswith("/api/topology/positions")):
+            page.locator("#layoutBtn").click()
+        page.wait_for_function("document.querySelector('#topologyToast').classList.contains('show')")
+        assert q("SELECT COUNT(*) n FROM topology_positions", one=True)["n"] == 2
+
+        with page.expect_response(lambda response: response.url.endswith("/api/topology/discover")):
+            page.locator("#discoverBtn").click()
+        page.wait_for_function("!document.querySelector('#discoverBtn').disabled")
+        assert page.evaluate("document.documentElement.scrollWidth") == width
+        assert errors == []
+        if width == 1280:
+            # Начальные данные пришли в HTML; следующий запрос — настоящий цикл 15 секунд.
+            page.wait_for_timeout(15800)
+            assert len(api_requests) >= 1
     finally:
         context.close()

@@ -12,7 +12,7 @@ os.environ["CLUSTER_ENABLED"] = "0"
 os.environ["SECRET_KEY"] = "test-only-secret-key"
 
 from switch_monitor import bootstrap  # noqa: F401,E402
-from switch_monitor import backups, cluster, config, db, incidents, monitoring, operations, runtime, state  # noqa: E402
+from switch_monitor import backups, cluster, config, db, incidents, monitoring, network, operations, runtime, state, topology_map  # noqa: E402
 from switch_monitor import syslog as syslog_service  # noqa: E402
 from switch_monitor.extensions import app  # noqa: E402
 from switch_monitor.routes import cluster as cluster_routes  # noqa: E402
@@ -37,6 +37,13 @@ def isolated_db(tmp_path, monkeypatch):
     monkeypatch.setattr(cluster, "_cluster_role_cache", {"role": "UNKNOWN", "ts": 0.0})
     monkeypatch.setattr(cluster, "_cluster_switchover_in_progress", False)
     syslog_service.reset_syslog_state()
+    network.FDB_CACHE.clear()
+    network.SW_MACS.clear()
+    network.FDB_SKIP.clear()
+    monkeypatch.setattr(topology_map, "_DISCOVERY", {
+        "running": False, "last_run": "", "last_error": "", "duration_ms": 0,
+        "neighbors": 0, "links": 0, "unknown": 0, "devices": 0,
+    })
     db.init_db()
     app.config.update(TESTING=True)
     return path

@@ -48,6 +48,9 @@ HIST_MAX_PER_PORT = int(os.environ.get("HISTORY_MAX_PER_PORT", "30"))   # пор
 HIST_KEEP_DAYS = int(os.environ.get("MAC_HISTORY_DAYS", "90"))
 
 
+TOPOLOGY_REFRESH = max(60, int(os.environ.get("TOPOLOGY_REFRESH_SEC", "300")))
+
+
 BACKUP_DIR = os.environ.get("BACKUP_DIR", os.path.join(os.path.dirname(DB_PATH), "backups"))
 
 

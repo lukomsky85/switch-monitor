@@ -43,6 +43,11 @@ ACTIONS = {
     "clients_edit": "client.edit",
     "clients_delete": "client.delete",
     "clients_import": "client.import",
+    "api_topology_discover": "topology.discover",
+    "api_topology_link_add": "topology.link.save",
+    "api_topology_link_confirm": "topology.link.confirm",
+    "api_topology_link_delete": "topology.link.delete",
+    "api_topology_positions": "topology.positions.save",
 }
 READ_ACTIONS = {
     "config_export": "config.export",

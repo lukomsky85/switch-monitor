@@ -225,11 +225,13 @@ td .sub.dn{white-space:normal;max-width:340px;line-height:1.3}
 <a href="{{ url_for('loops') }}" class="{{ 'on' if ep == 'loops' }}" aria-label="Петли" title="Петли">{{ icon('repeat') }}<span class="nav-t">Петли</span></a>
 <a href="{{ url_for('incidents') }}" class="{{ 'on' if ep == 'incidents' }}" aria-label="Инциденты" title="Инциденты">{{ icon('bell') }}<span class="nav-t">Инциденты</span></a>
 <a href="{{ url_for('analytics') }}" class="{{ 'on' if ep == 'analytics' }}" aria-label="Аналитика" title="Аналитика">{{ icon('activity') }}<span class="nav-t">Аналитика</span></a>
+<a href="{{ url_for('topology_page') }}" class="nav-utility{{ ' on' if ep == 'topology_page' else '' }}" aria-label="Топология" title="Топология">{{ icon('topology') }}<span class="nav-t">Топология</span></a>
 <a href="{{ url_for('events') }}" class="nav-utility{{ ' on' if ep == 'events' else '' }}" aria-label="Журнал" title="Журнал">{{ icon('scroll') }}<span class="nav-t">Журнал</span></a>
 <a href="{{ url_for('syslog_page') }}" class="nav-utility{{ ' on' if ep == 'syslog_page' else '' }}" aria-label="Syslog" title="Syslog">{{ icon('list') }}<span class="nav-t">Syslog</span></a>
 {% if can_admin %}<a href="{{ url_for('operations_page') }}" class="nav-utility{{ ' on' if ep == 'operations_page' else '' }}" aria-label="Эксплуатация" title="Эксплуатация">{{ icon('activity') }}<span class="nav-t">Эксплуатация</span></a><a href="{{ url_for('settings') }}" class="nav-utility{{ ' on' if ep.startswith('settings') or ep.startswith('config') or ep == 'backups_page' else '' }}" aria-label="Настройки" title="Настройки">{{ icon('sliders') }}<span class="nav-t">Настройки</span></a>{% endif %}
-{% set system_on = ep in ('events','syslog_page','operations_page') or ep.startswith('settings') or ep.startswith('config') or ep == 'backups_page' %}
+{% set system_on = ep in ('events','syslog_page','operations_page','topology_page') or ep.startswith('settings') or ep.startswith('config') or ep == 'backups_page' %}
 <details class="nav-menu"><summary class="{{ 'on' if system_on else '' }}" aria-label="Система" title="Система">{{ icon('sliders') }}<span class="nav-t">Система</span></summary><div class="nav-pop">
+<a href="{{ url_for('topology_page') }}" class="{{ 'on' if ep == 'topology_page' else '' }}">{{ icon('topology') }}Топология</a>
 <a href="{{ url_for('events') }}" class="{{ 'on' if ep == 'events' else '' }}">{{ icon('scroll') }}Журнал</a>
 <a href="{{ url_for('syslog_page') }}" class="{{ 'on' if ep == 'syslog_page' else '' }}">{{ icon('list') }}Syslog</a>
 {% if can_admin %}<a href="{{ url_for('operations_page') }}" class="{{ 'on' if ep == 'operations_page' else '' }}">{{ icon('activity') }}Эксплуатация</a><a href="{{ url_for('settings') }}" class="{{ 'on' if ep.startswith('settings') or ep.startswith('config') or ep == 'backups_page' else '' }}">{{ icon('sliders') }}Настройки</a>{% endif %}
