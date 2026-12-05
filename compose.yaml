@@ -1,0 +1,40 @@
+services:
+  switch-monitor:
+    image: switch-monitor:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      PORT: "8080"
+      DB_PATH: /data/monitor.db
+      BACKUP_DIR: /data/backups
+      SNMP_TRAP_PORT: "${SNMP_TRAP_PORT:-1162}"
+      GUNICORN_THREADS: "${GUNICORN_THREADS:-8}"
+      CLUSTER_ENABLED: "0"
+    ports:
+      - "${HTTP_BIND:-127.0.0.1}:${HTTP_PORT:-8080}:8080"
+      # При необходимости раскомментируйте приём Syslog и SNMP traps:
+      # - "${SYSLOG_BIND:-0.0.0.0}:${SYSLOG_PORT:-1514}:1514/udp"
+      # - "${SYSLOG_BIND:-0.0.0.0}:${SYSLOG_PORT:-1514}:1514/tcp"
+      # - "${SNMP_TRAP_BIND:-0.0.0.0}:${SNMP_TRAP_HOST_PORT:-162}:1162/udp"
+    volumes:
+      - switch-monitor-data:/data
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 40s
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  switch-monitor-data:

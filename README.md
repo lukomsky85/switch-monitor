@@ -11,6 +11,7 @@ Switch Monitor помогает системному администратор�
 ![Flask](https://img.shields.io/badge/Flask-3-000000?logo=flask)
 ![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?logo=sqlite)
 ![Gunicorn](https://img.shields.io/badge/Gunicorn-production-499848?logo=gunicorn&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 ![SNMP](https://img.shields.io/badge/SNMP-v1%20%2F%20v2c%20%2F%20v3-2563EB)
 ![Syslog](https://img.shields.io/badge/Syslog-RFC%203164%20%2F%205424-475569)
 ![Telegram](https://img.shields.io/badge/Telegram-alerts%20%2F%20bot-26A5E4?logo=telegram&logoColor=white)
@@ -55,7 +56,35 @@ Switch Monitor помогает системному администратор�
 
 ## Быстрый старт
 
-Требуется Linux с `apt`, `dnf` или `yum` для автоматической установки. Для ручного запуска нужны Python 3 и зависимости из `requirements.txt`.
+Доступны установка через **Docker Compose** и штатная установка на Linux с `apt`, `dnf` или `yum`. Для ручного запуска нужны Python 3 и зависимости из `requirements.txt`.
+
+### Docker Compose
+
+Требуются Docker Engine и Docker Compose v2. Образ запускает Gunicorn от непривилегированного пользователя, а SQLite, резервные копии и автоматически созданные ключи сохраняет в named volume.
+
+```bash
+git clone https://github.com/lukomsky85/switch-monitor.git
+cd switch-monitor
+cp .env.example .env
+```
+
+Откройте `.env` и обязательно задайте `WEB_PASS` длиной **от 12 до 128 символов**. Пустой и слабый начальный пароль остановит запуск. Затем выполните:
+
+```bash
+docker compose up -d --build
+docker compose ps
+docker compose logs -f switch-monitor
+```
+
+Панель по умолчанию доступна на `http://127.0.0.1:8080`, health-check — на `http://127.0.0.1:8080/healthz/live`. Для доступа из локальной сети укажите `HTTP_BIND=0.0.0.0` в `.env` и повторно выполните `docker compose up -d`. Для работы через интернет используйте HTTPS reverse proxy и при необходимости `TRUSTED_HOSTS`.
+
+- Начальные `WEB_USER`/`WEB_PASS` создают администратора только при пустой таблице пользователей; дальнейшая смена пароля выполняется в **«Учётной записи»**.
+- Если `SECRET_KEY` и `SNMPV3_KEY` в `.env` пусты, entrypoint создаёт их автоматически и сохраняет в `/data/.secret-key` и `/data/.snmpv3-key`. При переносе существующей базы задайте прежний `SNMPV3_KEY`, иначе сохранённые SNMPv3-ключи нельзя будет расшифровать.
+- База `/data/monitor.db`, каталог `/data/backups` и файлы ключей находятся в постоянном volume `switch-monitor-data`. Для резервного копирования используйте штатные `.db.gz`-архивы приложения, а не копирование live SQLite-файла.
+- Для обновления выполните `git pull` и `docker compose up -d --build`. В Docker обновление производится через образ; веб-функция Git update/rollback предназначена для установки через `install.sh`.
+- Compose-конфигурация описывает один узел. Для active-passive HA с keepalived/VRRP используйте штатный установщик на двух Linux-серверах.
+
+Приёмники Syslog и SNMP traps по умолчанию не опубликованы наружу. В `compose.yaml` подготовлены закомментированные порты: Syslog UDP/TCP 1514 и перенаправление хостового UDP 162 на контейнерный UDP 1162 для traps. Публикуйте их только для доверенных сетевых источников.
 
 ### Автоматическая установка на Linux
 
@@ -275,15 +304,21 @@ sudo bash install.sh slave IP_PRIMARY 8080
 
 ### Quick start
 
+With Docker Compose:
+
 ```bash
 git clone https://github.com/lukomsky85/switch-monitor.git
 cd switch-monitor
-sudo bash install.sh
+cp .env.example .env
+# Set a strong WEB_PASS (12–128 characters) in .env first.
+docker compose up -d --build
 ```
 
-The installer supports distributions with `apt`, `dnf` or `yum`, creates a virtual environment and registers a systemd service. The default web port is `8080`. Set a strong initial password and persistent secret keys before production use; the detailed Russian sections above cover manual startup, environment variables, SNMPv3, HA, security and operations.
+The container runs Gunicorn as an unprivileged user and keeps SQLite, backups and auto-generated Flask/SNMPv3 keys in a persistent volume. By default the dashboard listens on `127.0.0.1:8080`; set `HTTP_BIND=0.0.0.0` for LAN access and use an HTTPS reverse proxy for untrusted networks.
 
-The automated suite uses temporary SQLite databases and includes unit, integration, security and real Chromium browser tests. GitHub Actions runs unit/integration and browser jobs on every push and pull request.
+For a native Linux installation, run `sudo bash install.sh` instead. The installer supports distributions with `apt`, `dnf` or `yum`, creates a virtual environment and registers a systemd service. Use the native installer for the optional two-node keepalived/VRRP HA deployment; Compose is a single-node setup. The detailed Russian sections above cover manual startup, environment variables, SNMPv3, security and operations.
+
+The automated suite uses temporary SQLite databases and includes unit, integration, security and real Chromium browser tests. GitHub Actions runs unit/integration, browser and Docker build/container smoke-test jobs on every push and pull request.
 
 ## Подробная документация
 
@@ -567,6 +602,10 @@ SNMPv3 работает для всего основного опроса: `sysU
 switch-monitor/
 ├── app.py                      # python app.py; экспортирует app для Gunicorn
 ├── gunicorn.conf.py            # production worker и запуск фоновых задач
+├── Dockerfile                  # непривилегированный production-образ и healthcheck
+├── compose.yaml                # одноузловой запуск, volume и проброс портов
+├── docker-entrypoint.sh        # проверка WEB_PASS и постоянные ключи контейнера
+├── .env.example                # безопасный шаблон конфигурации Compose
 ├── install.sh                  # установка программы, пакета и шаблонов
 ├── cluster_enable.py           # root-owned помощник включения HA
 ├── requirements.txt
@@ -632,7 +671,7 @@ python -m pytest -m browser -q
 python -m pytest -q
 ```
 
-Workflow **Tests** в `.github/workflows/tests.yml` запускает обе группы при каждом `push` и Pull Request. Для повторяющихся запусков одной ветки предыдущий незавершённый workflow отменяется, а зависимости Python кэшируются.
+Workflow **Tests** в `.github/workflows/tests.yml` запускает unit/integration и браузерные группы, а также отдельную сборку Docker-образа с Compose validation и container smoke-test при каждом `push` и Pull Request. Docker-проверка подтверждает healthcheck, запуск под UID 10001, ICMP, создание SQLite и постоянных ключей. Для повторяющихся запусков одной ветки предыдущий незавершённый workflow отменяется, а зависимости Python кэшируются.
 
 Группа масштабируемости сравнивает новый рейтинг недоступности с прежним алгоритмом как эталоном: состояние до начала периода, ограничение покрытия, длительность простоя, число отказов, сортировка и `limit` должны совпадать. Отдельно проверяются неизменные три SQL-запроса при росте с 10 до 120 устройств, один batch-commit для 64 нормальных портов, отсутствие инцидентных подключений без открытых инцидентов и полный rollback счётчиков, streak-состояний и часовых агрегатов при искусственном сбое. Нагрузочные проверки намеренно не содержат хрупких утверждений вида «обязано выполниться быстрее N миллисекунд».
 
