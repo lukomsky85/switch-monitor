@@ -4,16 +4,16 @@
 <link rel="icon" href="{{ favicon }}">
 <script>(function(){try{var t=localStorage.getItem('sm_theme');if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 <style>
-:root{color-scheme:light;--bg:#fafafa;--card:#fff;--text:#171717;--muted:#666a73;--line:#e6e7ea;--head:#111113;
---primary:#4f5bd5;--primary-h:#4350c4;--primary-btn:#5e6ad2;--ok:#157f4a;--ok-bg:#e7f6ee;--bad:#d92d3a;--bad-bg:#fdecee;--row-bad:#fff6f6;
---warn:#a35a00;--warn-bg:#fff3dc;--idle-bg:#f1f1f3;--input:#fff;--info:#3a45b5;--info-bg:#eceefd;
---shadow:none;--radius:10px;--ring:#4f5bd533}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#08090a;--card:#0f1011;--text:#ededf0;--muted:#8a8f98;--line:#23252a;--head:#08090a;
---primary:#8a93f0;--primary-h:#a0a8f5;--primary-btn:#5e6ad2;--ok:#4ade9a;--ok-bg:#0f2a1d;--bad:#ff7a82;--bad-bg:#2e1316;--row-bad:#1a1013;--warn:#f5b04a;--warn-bg:#2a1f0b;
---idle-bg:#18191c;--input:#0b0c0d;--info:#a5b4fc;--info-bg:#1b1e3a;--shadow:none;--ring:#8a93f044}}
-:root[data-theme=dark]{color-scheme:dark;--bg:#08090a;--card:#0f1011;--text:#ededf0;--muted:#8a8f98;--line:#23252a;--head:#08090a;
---primary:#8a93f0;--primary-h:#a0a8f5;--primary-btn:#5e6ad2;--ok:#4ade9a;--ok-bg:#0f2a1d;--bad:#ff7a82;--bad-bg:#2e1316;--row-bad:#1a1013;--warn:#f5b04a;--warn-bg:#2a1f0b;
---idle-bg:#18191c;--input:#0b0c0d;--info:#a5b4fc;--info-bg:#1b1e3a;--shadow:none;--ring:#8a93f044}
+:root{color-scheme:light;--bg:#f3f4f6;--card:#fff;--text:#1f2937;--muted:#6b7280;--line:#e5e7eb;--head:#111827;
+--primary:#2563eb;--primary-h:#1d4ed8;--ok:#15803d;--ok-bg:#dcfce7;--bad:#dc2626;--bad-bg:#fee2e2;--row-bad:#fef6f6;
+--warn:#b45309;--warn-bg:#fef3c7;--idle-bg:#eceff3;--input:#fff;--info:#1e40af;--info-bg:#dbeafe;
+--shadow:0 1px 2px #0000000d,0 1px 3px #0000001a}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0f172a;--card:#1e293b;--text:#e2e8f0;--muted:#94a3b8;
+--line:#334155;--head:#0b1220;--ok:#4ade80;--ok-bg:#14532d;--bad:#f87171;--bad-bg:#5b1a1a;--row-bad:#2a1a21;--warn:#fbbf24;--warn-bg:#451a03;
+--idle-bg:#2b3a50;--input:#0f172a;--info:#bfdbfe;--info-bg:#1e3a5f;--shadow:none}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#0f172a;--card:#1e293b;--text:#e2e8f0;--muted:#94a3b8;
+--line:#334155;--head:#0b1220;--ok:#4ade80;--ok-bg:#14532d;--bad:#f87171;--bad-bg:#5b1a1a;--row-bad:#2a1a21;--warn:#fbbf24;--warn-bg:#451a03;
+--idle-bg:#2b3a50;--input:#0f172a;--info:#bfdbfe;--info-bg:#1e3a5f;--shadow:none}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 body{margin:0;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:var(--bg);color:var(--text)}
@@ -215,54 +215,6 @@ td .sub.dn{white-space:normal;max-width:340px;line-height:1.3}
 @media (max-width:560px){.bt,.nav-t{display:none}header .brand{display:none}header nav{flex:1;justify-content:flex-start;overflow-x:auto;overscroll-behavior-inline:contain;scrollbar-width:none}header nav::-webkit-scrollbar{display:none}header nav>.nav-menu{display:none}nav a{padding:8px 10px;flex:none}.settings-head{align-items:stretch;flex-direction:column;gap:12px}.settings-head h2{font-size:22px}.settings-save{width:100%;justify-content:center}.settings-tab{padding:9px 11px;font-size:13px}}
 @media (max-width:380px){header .wrap{gap:2px;padding:0 10px}header .brand{display:none}header nav{flex:1;justify-content:space-between;gap:0}header nav a{padding:8px 7px}header #theme{padding:8px 5px}}
 @media (max-width:820px){.tiles{grid-template-columns:repeat(2,1fr)}.grid2,.row2{grid-template-columns:1fr}.toolbar #q{width:100%;flex:1 1 100%}.settings-layout{grid-template-columns:minmax(0,1fr);gap:12px}.settings-nav{position:sticky;top:0;z-index:5;flex-direction:row;overflow-x:auto;overscroll-behavior-inline:contain;scrollbar-width:thin;padding:4px 0 8px;background:var(--bg)}.settings-tab{flex:none}.settings-tab[aria-selected=true]{box-shadow:inset 0 -3px 0 var(--primary)}}
-
-/* ===== Skin: Linear/Vercel (слой поверх базовых стилей; удалите блок, чтобы вернуть прежний вид) ===== */
-body{font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;font-feature-settings:"cv11","ss01";letter-spacing:-.006em;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
-td,th,.n,.tile .n,.status-filter .n,.client-metric strong{font-variant-numeric:tabular-nums}
-td.ip,.mono,code{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;letter-spacing:0}
-::selection{background:var(--ring)}
-header{position:sticky;top:0;z-index:40;background:color-mix(in srgb,var(--bg) 82%,transparent);-webkit-backdrop-filter:saturate(180%) blur(12px);backdrop-filter:saturate(180%) blur(12px);color:var(--text);border-bottom:1px solid var(--line)}
-header .wrap{height:56px}
-.brand{font-weight:600;font-size:15px;letter-spacing:-.01em}
-.logo{width:26px;height:26px;border-radius:7px;background:var(--text);color:var(--bg);box-shadow:none}.logo .ic{width:15px;height:15px}
-nav a,.nav-menu>summary{color:var(--muted);font-weight:500;padding:6px 11px;border-radius:7px}
-nav>a:hover,.nav-menu>summary:hover{background:var(--idle-bg);color:var(--text)}
-nav>a.on,.nav-menu>summary.on,.nav-menu[open]>summary{background:var(--idle-bg);color:var(--text)}
-#theme{color:var(--muted)}#theme:hover{background:var(--idle-bg);color:var(--text)}
-.user-menu>summary{color:var(--muted)}.user-menu>summary:hover{background:var(--idle-bg);color:var(--text)}
-.user-avatar{background:var(--primary-btn);font-size:12px;font-weight:600}
-.nav-menu>summary:focus-visible,.user-menu>summary:focus-visible{outline:2px solid var(--primary)}
-.nav-pop,.user-pop{border-radius:12px;box-shadow:0 8px 30px #00000026,0 0 0 1px var(--line)}
-main{padding:28px 0 56px;--dashboard-accent:var(--primary)}
-.card,.status-overview,.client-metrics{border-radius:12px;box-shadow:none}
-.tile{box-shadow:none}
-.status-filter.on{background:color-mix(in srgb,var(--primary) 8%,var(--card))}
-.status-filter .n{font-weight:600;letter-spacing:-.035em}
-.btn,button{padding:6px 12px;border-radius:8px;font-weight:500;transition:background-color .12s ease,border-color .12s ease,color .12s ease}
-.btn:hover,button:hover{border-color:color-mix(in srgb,var(--text) 22%,var(--line))}
-.btn.primary,button.primary{background:var(--primary-btn);border-color:var(--primary-btn);color:#fff}
-.btn.primary:hover,button.primary:hover{background:var(--primary-h);border-color:var(--primary-h);filter:brightness(.94)}
-input:not([type=checkbox]):not([type=radio]):not([type=file]),select,textarea{border-radius:8px;padding:8px 11px;transition:border-color .12s ease,box-shadow .12s ease}
-input:focus,select:focus,textarea:focus{outline:0;border-color:var(--primary);box-shadow:0 0 0 3px var(--ring)}
-input::placeholder,textarea::placeholder{color:var(--muted);opacity:.8}
-label{font-weight:500}
-th{font-size:11px;font-weight:500;letter-spacing:.06em}
-th,td{border-bottom-color:color-mix(in srgb,var(--line) 70%,transparent)}
-.devices-table th,.clients-table th{background:color-mix(in srgb,var(--idle-bg) 55%,var(--card))}
-tbody tr:hover,.devices-table tbody tr.device-row:hover,.clients-table .client-row:hover{background:color-mix(in srgb,var(--idle-bg) 70%,transparent)}
-tr.down{box-shadow:inset 2px 0 0 var(--bad)}
-.pill{font-weight:500;font-size:12px;padding:2px 9px;border:1px solid color-mix(in srgb,currentColor 22%,transparent)}
-.tag,.chip{font-weight:500;border-radius:6px}
-.live-badge{font-weight:500;border:1px solid color-mix(in srgb,currentColor 22%,transparent)}
-.dashboard-head h1,.clients-head h1,.settings-head h2{font-weight:600;letter-spacing:-.03em}
-.eyebrow{font-weight:600;letter-spacing:.1em}
-.ib{border-radius:8px}
-.settings-tab{border-radius:8px;font-weight:500}.settings-tab[aria-selected=true]{box-shadow:none;background:var(--idle-bg);color:var(--text)}
-.flash{border:1px solid color-mix(in srgb,var(--info) 20%,transparent)}
-.empty{border:1px dashed var(--line);border-radius:12px}
-*{scrollbar-width:thin;scrollbar-color:var(--line) transparent}
-@media (prefers-reduced-motion:reduce){.btn,button,input,select,textarea{transition:none}}
-/* ===== /Skin ===== */
 </style>{% block head %}{% endblock %}</head><body class="{{ 'is-admin' if can_admin else 'no-admin' }}">
 {% set ep = request.endpoint or '' %}
 <header><div class="wrap"><div class="brand"><span class="logo">{{ icon('switch') }}</span><span class="bt">Switch Monitor</span></div>
