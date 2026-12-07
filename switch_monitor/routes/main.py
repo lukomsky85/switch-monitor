@@ -13,7 +13,7 @@ import re
 import sqlite3
 from ..cluster import cluster_am_i_primary
 from ..config import CLUSTER_NODE_ID, CONFIG_FIELDS, DB_PATH, DEFAULTS, HOST_RE, MT_ENCODINGS, TS_FMT
-from ..db import get_settings, now, q
+from ..db import encrypt_setting, get_settings, now, q
 from ..extensions import app
 from ..incidents import close_incidents_for_switch
 from ..monitoring import CHECK_LOCK, cycle, monitor_health, switch_list
@@ -137,7 +137,7 @@ def import_config(data, mode, with_settings):
                 elif k == "mt_encoding":
                     v = v if v in MT_ENCODINGS else "auto"
                 c.execute("INSERT INTO settings(key, value) VALUES(?, ?) "
-                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, encrypt_setting(k, v)))
                 applied = True
         c.commit()
     except Exception:

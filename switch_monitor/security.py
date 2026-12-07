@@ -4,8 +4,10 @@ from urllib.parse import urlparse
 
 from flask import Response, g, jsonify, redirect, request, url_for
 
-from .config import TRUSTED_HOSTS
+from .config import COOKIE_SECURE, TRUSTED_HOSTS
+from . import ratelimit
 from .extensions import app
+from .ratelimit import AuthBusy
 from .users import ROLE_LABELS, ROLE_LEVELS, SESSION_COOKIE, authenticate, session_user
 
 
@@ -16,7 +18,11 @@ def csrf_guard():
         return None
     src = request.headers.get("Origin") or request.headers.get("Referer")
     if not src:
-        return None                           # curl / скрипты — не браузер
+        # Браузер всегда шлёт Origin на POST. Если его нет, но Fetch Metadata прямо говорит
+        # о чужом сайте — отклоняем; curl и скрипты (без Sec-Fetch-Site) по-прежнему проходят.
+        if request.headers.get("Sec-Fetch-Site", "") in ("cross-site", "same-site"):
+            return Response("Запрос отклонён (CSRF): межсайтовый запрос без Origin.", 403)
+        return None
     host = (urlparse(src).netloc or "").lower()
     ok = {request.host.lower()} | TRUSTED_HOSTS
     fwd = request.headers.get("X-Forwarded-Host")
@@ -32,6 +38,12 @@ def security_headers(response):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "same-origin")
+    # Директивы, не требующие переписывания inline-скриптов: защита от встраивания и подмены форм.
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'")
+    if request.is_secure:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
     if request.endpoint in (
             "login", "account", "users_page", "audit_page", "operations_page",
             "api_operations_status", "api_database_check", "edit", "ports_diag",
@@ -75,6 +87,24 @@ def _unauthorized():
     return response
 
 
+def cookie_secure():
+    """Secure у cookie: по факту HTTPS (с учётом ProxyFix) либо принудительно через COOKIE_SECURE=1."""
+    return COOKIE_SECURE or request.is_secure
+
+
+def _too_many(busy=False):
+    msg = ("Сервер занят проверкой паролей, повторите через несколько секунд" if busy
+           else "Слишком много неудачных попыток входа. Повторите позже.")
+    wait = "3" if busy else str(ratelimit.LOGIN_WINDOW_MINUTES * 60)
+    if request.path.startswith("/api/"):
+        response = jsonify(ok=False, err=msg)
+        response.status_code = 429
+    else:
+        response = Response(msg, 429)
+    response.headers["Retry-After"] = wait
+    return response
+
+
 def _forbidden():
     if request.path.startswith("/api/"):
         return jsonify(ok=False, err="Недостаточно прав для этого действия"), 403
@@ -93,11 +123,18 @@ def _authenticate_request():
     # Старые скрипты продолжают работать, но проверяются против таблицы пользователей.
     cred = request.authorization
     if cred and cred.type == "basic":
-        user = authenticate(cred.username or "", cred.password or "")
+        name, ip = cred.username or "", request.remote_addr or ""
+        if ratelimit.is_blocked(name, ip):    # до PBKDF2: заблокированные запросы дёшевы
+            return _too_many()
+        try:
+            user = authenticate(name, cred.password or "")
+        except AuthBusy:
+            return _too_many(busy=True)
         if user:
             g.current_user = user
             g.auth_method = "basic"
             return None
+        ratelimit.record_failure(name, ip)
     return _unauthorized()
 
 

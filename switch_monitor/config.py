@@ -30,6 +30,14 @@ EVENTS_KEEP_DAYS = int(os.environ.get("EVENTS_KEEP_DAYS", "90"))
 
 
 TRUSTED_HOSTS = {h.strip().lower() for h in os.environ.get("TRUSTED_HOSTS", "").split(",") if h.strip()}
+# Сколько reverse-proxy стоит перед приложением (0 — прямой доступ). При значении > 0 реальный IP клиента,
+# схема https и Host берутся из X-Forwarded-* (werkzeug ProxyFix). Не включайте без прокси: заголовки подделываются.
+try:
+    TRUST_PROXY_HOPS = max(0, min(5, int(os.environ.get("TRUST_PROXY_HOPS", "0") or 0)))
+except ValueError:
+    TRUST_PROXY_HOPS = 0
+# Принудительный флаг Secure у cookie сессии (если TLS завершается на прокси без TRUST_PROXY_HOPS).
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0").strip() == "1"
 
 
 TS_FMT = "%Y-%m-%d %H:%M:%S"

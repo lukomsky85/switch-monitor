@@ -35,6 +35,10 @@ def rooted(path):
 
 ENV_FILE = rooted("/etc/switch-monitor.env")
 DATA_DIR = rooted("/var/lib/switch-monitor")
+# Файл роли лежит в каталоге root: пользователь службы не может подложить симлинк под временный файл,
+# который keepalived-скрипт (root) пишет и chmod-ит.
+ROLE_DIR = rooted("/run/switch-monitor")
+TMPFILES_CONF = rooted("/etc/tmpfiles.d/switch-monitor.conf")
 KEEPALIVED_DIR = rooted("/etc/keepalived")
 HELPER_LOG_TAG = "switch-monitor-cluster-enable"
 REQUEST_FILE = os.path.join(DATA_DIR, "cluster-enable.request")
@@ -223,16 +227,19 @@ def write_keepalived(config, env):
         secret = secrets.token_urlsafe(48)
     vrrp_pass = env.get("VRRP_PASS", "")[:8] or random_alnum(8)
     peer_url = f"http://{config['peer_ip']}:{config['port']}" if config["peer_ip"] else env.get("CLUSTER_PEERS", "")
-    role_file = os.path.join(DATA_DIR, "cluster-role")
+    role_file = os.path.join(ROLE_DIR, "cluster-role")
     switchover_file = os.path.join(DATA_DIR, "cluster-switchover")
 
     notify = f"""#!/bin/sh
 set -eu
 STATE=\"${{3:-BACKUP}}\"
-TMP=\"{role_file}.$$\"
+ROLE_DIR=\"{ROLE_DIR}\"
+umask 022
+install -d -m 0755 -o root -g root \"$ROLE_DIR\"
+TMP=$(mktemp \"$ROLE_DIR/.cluster-role.XXXXXX\")
 printf '%s\\n' \"$STATE\" > \"$TMP\"
 chmod 0644 \"$TMP\"
-mv -f \"$TMP\" \"{role_file}\"
+mv -f \"$TMP\" \"$ROLE_DIR/cluster-role\"
 logger -t switch-monitor \"VRRP {APP_NAME}: $STATE\"
 """
     check = f"""#!/bin/sh
@@ -289,7 +296,12 @@ vrrp_instance VI_1 {{
     atomic_write(NOTIFY_SCRIPT, notify, mode=0o755)
     atomic_write(CHECK_SCRIPT, check, mode=0o755)
     atomic_write(KEEPALIVED_CONF, keepalived, mode=0o600)
+    os.makedirs(ROLE_DIR, mode=0o755, exist_ok=True)
     atomic_write(role_file, "BACKUP\n", mode=0o644)
+    os.makedirs(os.path.dirname(TMPFILES_CONF), exist_ok=True)
+    # /run — tmpfs: пересоздаём каталог и безопасное начальное состояние при каждой загрузке.
+    atomic_write(TMPFILES_CONF, "d /run/switch-monitor 0755 root root -\n"
+                 "f /run/switch-monitor/cluster-role 0644 root root - BACKUP\n", mode=0o644)
     return {
         "CLUSTER_ENABLED": "1",
         "CLUSTER_NODE_ID": socket.gethostname(),

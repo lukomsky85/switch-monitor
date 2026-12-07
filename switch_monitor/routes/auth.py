@@ -9,14 +9,16 @@ from ..audit import ACTIONS, READ_ACTIONS, audit_event, list_audit
 from ..config import TS_FMT
 from ..db import q
 from ..extensions import app
-from ..security import admin_required, auth, safe_next_url
+from .. import ratelimit
+from ..ratelimit import AuthBusy
+from ..security import admin_required, auth, cookie_secure, safe_next_url
 from ..users import (ROLE_LABELS, ROLES, SESSION_COOKIE, active_admin_count, authenticate,
                      change_password, create_session, create_user, list_sessions,
                      revoke_other_sessions, revoke_session, revoke_user_sessions, session_user,
                      update_user, user_by_id)
 
-LOGIN_MAX_ATTEMPTS = max(3, int(os.environ.get("LOGIN_MAX_ATTEMPTS", "5")))
-LOGIN_WINDOW_MINUTES = max(1, int(os.environ.get("LOGIN_WINDOW_MINUTES", "15")))
+LOGIN_MAX_ATTEMPTS = ratelimit.LOGIN_MAX_ATTEMPTS          # читается при вызове: тесты подменяют значение
+LOGIN_WINDOW_MINUTES = ratelimit.LOGIN_WINDOW_MINUTES
 ACTION_LABELS = {
     "auth.login": "Успешный вход",
     "auth.login_failed": "Неудачный вход",
@@ -35,23 +37,19 @@ def _login_key(username):
 
 def _login_blocked(username):
     name, ip = _login_key(username)
-    cutoff = (datetime.now() - timedelta(minutes=LOGIN_WINDOW_MINUTES)).strftime(TS_FMT)
-    row = q("SELECT COUNT(*) n FROM login_attempts WHERE username=? AND ip=? AND ts>=?",
-            (name, ip, cutoff), one=True)
-    return row["n"] >= LOGIN_MAX_ATTEMPTS
+    return ratelimit.is_blocked(name, ip, max_user=LOGIN_MAX_ATTEMPTS)
 
 
 def _record_login_failure(username):
     name, ip = _login_key(username)
-    q("INSERT INTO login_attempts(username,ip,ts) VALUES(?,?,?)",
-      (name, ip, datetime.now().strftime(TS_FMT)))
+    ratelimit.record_failure(name, ip)
     audit_event("auth.login_failed", actor={"username": name or "unknown"},
                 target="web-login", details={"reason": "invalid_credentials"}, ip=ip)
 
 
 def _clear_login_failures(username):
     name, ip = _login_key(username)
-    q("DELETE FROM login_attempts WHERE username=? AND ip=?", (name, ip))
+    ratelimit.clear_failures(name, ip)
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -66,7 +64,11 @@ def login():
         if _login_blocked(username):
             return render_template("login.html", next_url=next_url, username=username,
                                    error=f"Слишком много неудачных попыток. Повторите через {LOGIN_WINDOW_MINUTES} мин."), 429
-        user = authenticate(username, request.form.get("password", ""))
+        try:
+            user = authenticate(username, request.form.get("password", ""))
+        except AuthBusy:
+            return render_template("login.html", next_url=next_url, username=username,
+                                   error="Сервер занят проверкой паролей. Повторите через несколько секунд."), 429
         if not user:
             _record_login_failure(username)
             return render_template("login.html", next_url=next_url, username=username,
@@ -76,7 +78,7 @@ def login():
         audit_event("auth.login", actor=user, target="web-login", ip=request.remote_addr or "")
         response = redirect(next_url or url_for("index"))
         response.set_cookie(SESSION_COOKIE, token, expires=expires, httponly=True,
-                            secure=request.is_secure, samesite="Lax", path="/")
+                            secure=cookie_secure(), samesite="Lax", path="/")
         return response
     return render_template("login.html", next_url=next_url, username="", error="")
 
@@ -87,7 +89,7 @@ def logout():
     audit_event("auth.logout", target="web-login", ip=request.remote_addr or "")
     revoke_session(request.cookies.get(SESSION_COOKIE, ""))
     response = redirect(url_for("login"))
-    response.delete_cookie(SESSION_COOKIE, httponly=True, secure=request.is_secure,
+    response.delete_cookie(SESSION_COOKIE, httponly=True, secure=cookie_secure(),
                            samesite="Lax", path="/")
     return response
 
@@ -105,7 +107,12 @@ def account():
 def account_password():
     current = request.form.get("current_password", "")
     new = request.form.get("new_password", "")
-    if not authenticate(g.current_user["username"], current):
+    try:
+        current_ok = authenticate(g.current_user["username"], current)
+    except AuthBusy:
+        flash("Сервер занят проверкой паролей. Повторите через несколько секунд")
+        return redirect(url_for("account"))
+    if not current_ok:
         flash("Текущий пароль указан неверно")
     elif new != request.form.get("password_confirm", ""):
         flash("Новый пароль и подтверждение не совпадают")

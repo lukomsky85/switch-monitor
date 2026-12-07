@@ -364,20 +364,76 @@ def init_db():
     c.close()
     # Импорт после фиксации схемы: сервис пользователей использует обычные q()-подключения.
     from .users import bootstrap_admin, cleanup_auth_tables
+    encrypt_stored_secrets()
     bootstrap_admin()
     cleanup_auth_tables()
+
+
+# Секреты в таблице settings хранятся зашифрованными (Fernet, ключ из SNMPV3_KEY/SECRET_KEY через HKDF).
+# Утечка БД, бэкапа или снимка репликации не раскрывает пароль MikroTik и токен Telegram-бота.
+SECRET_SETTINGS = ("mt_pass", "tg_token")
+_SETTING_PREFIX = "smset1."
+_decrypt_warned = set()
+
+
+def _settings_fernet():
+    import base64
+    from cryptography.fernet import Fernet
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    from .snmpv3 import _root_key
+    material = HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                    info=b"switch-monitor/settings/secret-encryption/v1").derive(_root_key())
+    return Fernet(base64.urlsafe_b64encode(material))
+
+
+def encrypt_setting(key, value):
+    """Шифрует секретную настройку; без постоянного ключа сохраняет прежнее поведение (plaintext)."""
+    from .snmpv3 import SnmpCredentialError
+    if key not in SECRET_SETTINGS or not value or str(value).startswith(_SETTING_PREFIX):
+        return value
+    try:
+        token = _settings_fernet().encrypt(str(value).encode("utf-8")).decode("ascii")
+    except SnmpCredentialError:
+        return value
+    return _SETTING_PREFIX + token
+
+
+def decrypt_setting(key, value):
+    if key not in SECRET_SETTINGS or not value or not str(value).startswith(_SETTING_PREFIX):
+        return value
+    from cryptography.fernet import InvalidToken
+    from .snmpv3 import SnmpCredentialError
+    try:
+        return _settings_fernet().decrypt(str(value)[len(_SETTING_PREFIX):].encode("ascii")).decode("utf-8")
+    except (InvalidToken, SnmpCredentialError, ValueError):
+        if key not in _decrypt_warned:
+            _decrypt_warned.add(key)
+            print(f"[settings] не удалось расшифровать «{key}»: проверьте SNMPV3_KEY/SECRET_KEY "
+                  "(в HA ключ должен совпадать на обоих узлах)", flush=True)
+        return ""
+
+
+def encrypt_stored_secrets():
+    """Одноразово шифрует секреты, сохранённые старыми версиями открытым текстом."""
+    for key in SECRET_SETTINGS:
+        row = q("SELECT value FROM settings WHERE key=?", (key,), one=True)
+        if row and row["value"] and not str(row["value"]).startswith(_SETTING_PREFIX):
+            encrypted = encrypt_setting(key, row["value"])
+            if encrypted != row["value"]:
+                q("UPDATE settings SET value=? WHERE key=?", (encrypted, key))
 
 
 def get_settings():
     s = dict(DEFAULTS)
     for r in q("SELECT key, value FROM settings"):
-        s[r["key"]] = r["value"]
+        s[r["key"]] = decrypt_setting(r["key"], r["value"])
     return s
 
 
 def set_setting(key, value):
     q("INSERT INTO settings(key, value) VALUES(?, ?) "
-      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, encrypt_setting(key, value)))
 
 
 def now():

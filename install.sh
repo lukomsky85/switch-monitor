@@ -305,7 +305,7 @@ configure_cluster() {
     fi
     set_env "CLUSTER_REPLICATION_INTERVAL" "${CLUSTER_REPLICATION_INTERVAL:-30}"
     set_env "CLUSTER_REPLICATION_TIMEOUT" "${CLUSTER_REPLICATION_TIMEOUT:-60}"
-    set_env "CLUSTER_ROLE_FILE" "${DATA_DIR}/cluster-role"
+    set_env "CLUSTER_ROLE_FILE" "/run/switch-monitor/cluster-role"
     set_env "CLUSTER_SWITCHOVER_FILE" "${DATA_DIR}/cluster-switchover"
     set_env "PYTHONUNBUFFERED" "1"
 
@@ -370,10 +370,14 @@ setup_keepalived() {
 # keepalived: INSTANCE name STATE priority
 set -eu
 STATE="\${3:-BACKUP}"
-TMP="${DATA_DIR}/.cluster-role.\$\$"
+ROLE_DIR="/run/switch-monitor"
+umask 022
+# Каталог принадлежит root: пользователь службы не может подложить симлинк под временный файл.
+install -d -m 0755 -o root -g root "\$ROLE_DIR"
+TMP=\$(mktemp "\$ROLE_DIR/.cluster-role.XXXXXX")
 printf '%s\n' "\$STATE" > "\$TMP"
 chmod 0644 "\$TMP"
-mv -f "\$TMP" "${DATA_DIR}/cluster-role"
+mv -f "\$TMP" "\$ROLE_DIR/cluster-role"
 logger -t switch-monitor "VRRP ${APP_NAME}: \$STATE"
 EOF
 
@@ -401,8 +405,14 @@ except Exception:
 PY
 EOF
     chmod 0755 "${NOTIFY_SCRIPT}" "${CHECK_SCRIPT}"
-    [[ -f "${DATA_DIR}/cluster-role" ]] || printf 'BACKUP\n' > "${DATA_DIR}/cluster-role"
-    chmod 0644 "${DATA_DIR}/cluster-role"
+    # Роль хранится в /run/switch-monitor (root:root): пользователь службы только читает её.
+    install -d -m 0755 -o root -g root /run/switch-monitor
+    [[ -f /run/switch-monitor/cluster-role ]] || printf 'BACKUP\n' > /run/switch-monitor/cluster-role
+    chmod 0644 /run/switch-monitor/cluster-role
+    # /run — tmpfs: после перезагрузки каталог и безопасное начальное состояние создаёт systemd-tmpfiles.
+    printf 'd /run/switch-monitor 0755 root root -\nf /run/switch-monitor/cluster-role 0644 root root - BACKUP\n' \
+        > /etc/tmpfiles.d/switch-monitor.conf
+    rm -f "${DATA_DIR}/cluster-role"
 
     cat > "${KEEPALIVED_CONF}" <<EOF
 # Сгенерировано install.sh для Switch Monitor.

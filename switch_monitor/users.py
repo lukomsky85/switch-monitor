@@ -8,6 +8,7 @@ import secrets
 
 from .config import TS_FMT, WEB_PASS, WEB_USER
 from .db import now, q
+from .ratelimit import auth_slot
 
 ROLES = ("admin", "operator", "viewer")
 ROLE_LABELS = {
@@ -82,7 +83,8 @@ def authenticate(username, password):
     user = user_by_name(username)
     # Даже при неизвестном логине выполняем PBKDF2, чтобы не раскрывать его временем ответа.
     encoded = user["password_hash"] if user else _DUMMY_PASSWORD_HASH
-    valid = verify_password(password or "", encoded)
+    with auth_slot():                 # ограничивает число одновременных дорогих PBKDF2
+        valid = verify_password(password or "", encoded)
     if not user or not user["enabled"] or not valid:
         return None
     return user
