@@ -14,7 +14,24 @@ from ..db import get_settings, now, q
 from ..extensions import app
 from ..network import OID_IFPHYS, _ip_key, behind_switch, diag_verdict, get_fdb, manual_uplinks, mt_ports_summary, parse_port_list, record_behind, snmp_diag, switch_macs, switch_macs_guess, update_clients
 from ..security import admin_required, auth, role
+from ..topology_map import sync_uplink_links
 from ..snmp import snmp_walk_ifaces, traffic_rates
+
+def _parse_uplink_parents(sid, ports_selected):
+    """{ifIndex: (parent_id, parent_if_index, parent_port)} из полей up_parent_<ifx> и up_pport_<ifx>."""
+    known = {r["id"] for r in q("SELECT id FROM switches")}
+    parents = {}
+    for ifx in ports_selected:
+        raw = request.form.get(f"up_parent_{ifx}", "").strip()
+        if not raw.isdigit() or int(raw) == sid or int(raw) not in known:
+            continue                                   # не выбран, сам себе или несуществующий — без родителя
+        text = " ".join(request.form.get(f"up_pport_{ifx}", "").split())[:PORT_LABEL_MAX]
+        if text.isdigit() and 0 < int(text) <= MAX_IF_INDEX:
+            parents[ifx] = (int(raw), int(text), "")   # число — ifIndex порта родителя
+        else:
+            parents[ifx] = (int(raw), 0, text)         # иначе — произвольная подпись порта
+    return parents
+
 
 @app.route("/ports/<int:sid>", methods=["GET", "POST"])
 @role("operator", write_only=True)
@@ -33,6 +50,7 @@ def ports(sid):
                               if x.isdigit() and 0 < int(x) <= MAX_IF_INDEX})[:MAX_WATCH_PORTS]
         old_uplinks = parse_port_list(sw["uplink_ports"])
         added_uplinks = [x for x in new_uplinks if x not in old_uplinks] if uplinks_posted else []
+        uplink_parents = _parse_uplink_parents(sid, new_uplinks) if uplinks_posted else {}
         submitted = {}
         for key, value in request.form.items():
             m = re.fullmatch(r"label_([1-9]\d{0,9})", key)
@@ -62,6 +80,11 @@ def ports(sid):
             if uplinks_posted:
                 c.execute("UPDATE switches SET uplink_ports=? WHERE id=?",
                           (",".join(map(str, new_uplinks)) or None, sid))
+                # Родители аплинков: из них строится топология (topology_map.sync_uplink_links).
+                c.execute("DELETE FROM switch_uplinks WHERE switch_id=?", (sid,))
+                for ifx, (pid, pif, plabel) in uplink_parents.items():
+                    c.execute("INSERT INTO switch_uplinks(switch_id, if_index, parent_id, parent_if_index, parent_port) "
+                              "VALUES(?,?,?,?,?)", (sid, ifx, pid, pif, plabel))
                 for ifx in added_uplinks:
                     # То, что раньше записали как «клиентов» этого порта, — транзитные MAC: убираем,
                     # иначе поиск и детекция петель продолжат на них ссылаться.
@@ -81,9 +104,15 @@ def ports(sid):
             raise
         finally:
             c.close()
+        topo_note = ""
+        if uplinks_posted:
+            try:
+                topo_note = f"; аплинков: {len(new_uplinks)}, связей на карте: {sync_uplink_links()}"
+            except Exception as exc:  # noqa: BLE001 — настройки портов уже сохранены, карта обновится при обнаружении
+                print("uplink topology sync error:", exc)
+                topo_note = f"; аплинков: {len(new_uplinks)}"
         flash(f"Контролируемых портов: {len(sel)}; пользовательских подписей: "
-              f"{sum(bool(x) for x in submitted.values())}"
-              + (f"; аплинков: {len(new_uplinks)}" if uplinks_posted else ""))
+              f"{sum(bool(x) for x in submitted.values())}" + topo_note)
         return redirect(url_for("ports", sid=sid) if submitted else url_for("index"))
     try:
         rows = snmp_walk_ifaces(sw["ip"], sw["snmp_community"] or "public", sw["port"] or 161,
@@ -96,7 +125,11 @@ def ports(sid):
               for r in q("SELECT if_index, label FROM port_labels WHERE switch_id=?", (sid,))}
     return render_template("ports.html", sw=sw, rows=sorted(rows.items()), err=err,
                            watched=watched, labels=labels, label_max=PORT_LABEL_MAX,
-                           uplinks=parse_port_list(sw["uplink_ports"]), config_hist_max=HIST_MAX_PER_PORT)
+                           uplinks=parse_port_list(sw["uplink_ports"]), config_hist_max=HIST_MAX_PER_PORT,
+                           uplink_parents={r["if_index"]: r for r in q("SELECT * FROM switch_uplinks WHERE switch_id=?", (sid,))},
+                           other_switches=q("SELECT id, name, ip FROM switches WHERE id!=? ORDER BY name COLLATE NOCASE, id", (sid,)),
+                           card_parent=(q("SELECT name FROM switches WHERE id=?", (sw["parent_id"],), one=True)
+                                        if sw["parent_id"] else None))
 
 
 @app.route("/ports/<int:sid>/uplink", methods=["POST"])

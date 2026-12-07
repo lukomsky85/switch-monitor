@@ -1,4 +1,4 @@
-"""Физическая топология: LLDP/CDP, осторожный MAC-инференс и ручные связи.
+"""Физическая топология: LLDP/CDP, осторожный MAC-инференс, ручные связи и связи из назначенных аплинков.
 
 Существующий topology.py отвечает за parent-зависимости тревог. Этот модуль не
 меняет их смысл и не считает parent_id/mt_uplink доказательством физического линка.
@@ -15,13 +15,13 @@ import time
 from . import db
 from .cluster import cluster_am_i_primary
 from .config import MAX_IF_INDEX, TOPOLOGY_REFRESH, TS_FMT
-from .network import FDB_CACHE, SW_MACS, switch_macs
+from .network import FDB_CACHE, SW_MACS, parse_port_list, switch_macs
 from .snmp import SnmpError, snmp_walk_cols_for
 from .state import task_heartbeat
 
 LLDP_REMOTE = "1.0.8802.1.1.2.1.4.1.1"
 CDP_CACHE = "1.3.6.1.4.1.9.9.23.1.2.1.1"
-TOPOLOGY_SOURCES = {"manual", "lldp", "cdp", "mac"}
+TOPOLOGY_SOURCES = {"manual", "lldp", "cdp", "mac", "uplink"}
 _DISCOVERY_LOCK = threading.Lock()
 _DISCOVERY = {
     "running": False, "last_run": "", "last_error": "", "duration_ms": 0,
@@ -287,6 +287,98 @@ def _store_discovery(observations, mac_links, ts):
         connection.close()
 
 
+def uplink_links_wanted():
+    """Какие связи следуют из назначенных аплинков.
+
+    * Порт отмечен аплинком и для него явно выбран родительский свич — связь подтверждена (решение оператора).
+    * Родитель явно не выбран, но он задан в карточке свича (parent_id): единственный аплинк даёт подтверждённую
+      связь, несколько аплинков — кандидатов (какой из портов к какому родителю, неизвестно).
+    * Нет родителя — связь не строится: у аплинка неизвестен второй конец.
+    """
+    switches = {r["id"]: r for r in db.q("SELECT id, name, parent_id, uplink_ports FROM switches")}
+    explicit = {(r["switch_id"], r["if_index"]): r for r in db.q("SELECT * FROM switch_uplinks")}
+    wanted = []
+    for sid, sw in switches.items():
+        ports = sorted(parse_port_list(sw["uplink_ports"]))
+        if not ports:
+            continue
+        card_parent = sw["parent_id"] if sw["parent_id"] in switches and sw["parent_id"] != sid else None
+        for ifx in ports:
+            chosen = explicit.get((sid, ifx))
+            if chosen and chosen["parent_id"] in switches and chosen["parent_id"] != sid:
+                parent = switches[chosen["parent_id"]]
+                wanted.append({
+                    "a_switch_id": sid, "a_if_index": ifx, "a_port": "",
+                    "b_switch_id": parent["id"], "b_if_index": chosen["parent_if_index"],
+                    "b_port": chosen["parent_port"], "source": "uplink", "status": "confirmed",
+                    "confidence": 100, "confirmed_by": "uplink",
+                    "evidence": (f"Аплинк задан вручную: порт #{ifx} свича «{sw['name']}» ведёт к "
+                                 f"родительскому «{parent['name']}»."),
+                })
+            elif card_parent:
+                parent = switches[card_parent]
+                single = len(ports) == 1
+                wanted.append({
+                    "a_switch_id": sid, "a_if_index": ifx, "a_port": "",
+                    "b_switch_id": parent["id"], "b_if_index": 0, "b_port": "",
+                    "source": "uplink", "status": "confirmed" if single else "candidate",
+                    "confidence": 90 if single else 70, "confirmed_by": "uplink" if single else "",
+                    "evidence": (f"Порт #{ifx} свича «{sw['name']}» отмечен аплинком, родитель из карточки — "
+                                 f"«{parent['name']}»" + ("." if single else
+                                 f"; у свича {len(ports)} аплинков, соответствие порта родителю не задано.")),
+                })
+    return wanted
+
+
+def sync_uplink_links():
+    """Приводит связи source='uplink' в соответствие с назначенными аплинками. Возвращает число связей.
+
+    Идемпотентно: лишние связи удаляются, подтверждение человеком (confirmed_by — имя пользователя) не сбрасывается,
+    а автоматическое повышение до confirmed снимается, если связь снова стала неоднозначной."""
+    wanted = uplink_links_wanted()
+    ts = db.now()
+    connection = sqlite3.connect(db.DB_PATH, timeout=15)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        keys = set()
+        for item in wanted:
+            a_sid, a_if, a_port, b_sid, b_if, b_port = _canonical(
+                item["a_switch_id"], item["a_if_index"], item["a_port"],
+                item["b_switch_id"], item["b_if_index"], item["b_port"])
+            key = _dedup_key("uplink", a_sid, a_if, a_port, b_sid, b_if, b_port)
+            keys.add(key)
+            confirmed = item["status"] == "confirmed"
+            row = connection.execute("SELECT id, confirmed_by FROM topology_links WHERE dedup_key=?", (key,)).fetchone()
+            if row is None:
+                connection.execute("""
+                    INSERT INTO topology_links(a_switch_id,a_if_index,a_port,b_switch_id,b_if_index,b_port,
+                        source,status,confidence,evidence,dedup_key,first_seen,last_seen,confirmed_by,confirmed_at)
+                    VALUES(?,?,?,?,?,?,'uplink',?,?,?,?,?,?,?,?)
+                """, (a_sid, a_if, a_port, b_sid, b_if, b_port, item["status"], item["confidence"],
+                      _clean(item["evidence"], 800), key, ts, ts,
+                      item["confirmed_by"] if confirmed else "", ts if confirmed else None))
+            elif row[1] not in ("", "uplink"):         # подтверждено человеком — статус не трогаем
+                connection.execute("UPDATE topology_links SET evidence=?, last_seen=? WHERE id=?",
+                                   (_clean(item["evidence"], 800), ts, row[0]))
+            else:
+                connection.execute("""
+                    UPDATE topology_links SET status=?, confidence=?, evidence=?, last_seen=?,
+                        confirmed_by=?, confirmed_at=? WHERE id=?
+                """, (item["status"], item["confidence"], _clean(item["evidence"], 800), ts,
+                      item["confirmed_by"] if confirmed else "", ts if confirmed else None, row[0]))
+        for (stale_key,) in connection.execute(
+                "SELECT dedup_key FROM topology_links WHERE source='uplink'").fetchall():
+            if stale_key not in keys:
+                connection.execute("DELETE FROM topology_links WHERE dedup_key=?", (stale_key,))
+        connection.commit()
+        return len(wanted)
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
 def _validate_switch_ids(switch_ids):
     if switch_ids is None:
         return None
@@ -399,6 +491,10 @@ def discover_topology(switch_ids=None, lock_acquired=False):
         mac_links = infer_mac_links(snapshots, identities)
         ts = db.now()
         _store_discovery(observations, mac_links, ts)
+        try:
+            sync_uplink_links()
+        except Exception as exc:  # noqa: BLE001 — связи из аплинков не должны ломать LLDP/CDP-обнаружение
+            errors.append(f"аплинки: {_clean(exc, 160)}")
         unknown = sum(item.get("remote_switch_id") is None for item in observations)
         _DISCOVERY.update(
             running=False, last_run=ts, last_error="; ".join(errors[-4:])[:800],
@@ -511,6 +607,8 @@ def delete_manual_link(link_id):
     item = db.q("SELECT id,source FROM topology_links WHERE id=?", (int(link_id),), one=True)
     if not item:
         return None
+    if item["source"] == "uplink":
+        return "uplink"
     if item["source"] != "manual":
         return False
     db.q("DELETE FROM topology_links WHERE id=?", (int(link_id),))
@@ -612,9 +710,21 @@ def topology_snapshot():
         })
     labels, states = _port_metadata(switches)
     loads = _current_loads()
+    uplink_ports = {r["id"]: (parse_port_list(r["uplink_ports"]), r["parent_id"])
+                    for r in db.q("SELECT id, parent_id, uplink_ports FROM switches")}
+    explicit = {(r["switch_id"], r["if_index"]): r["parent_id"] for r in db.q("SELECT * FROM switch_uplinks")}
     links = []
     for row in db.q("SELECT * FROM topology_links ORDER BY id"):
         item = dict(row)
+        if item["source"] == "uplink":
+            # Владелец — сторона, у которой этот порт назначен аплинком к другой стороне.
+            item["owner_switch_id"] = None
+            for mine, other in (("a", "b"), ("b", "a")):
+                sid, ifx, peer = item[f"{mine}_switch_id"], item[f"{mine}_if_index"], item[f"{other}_switch_id"]
+                ports, card_parent = uplink_ports.get(sid, (set(), None))
+                if ifx in ports and explicit.get((sid, ifx), card_parent) == peer:
+                    item["owner_switch_id"] = sid
+                    break
         for prefix in ("a", "b"):
             sid, ifx = item[f"{prefix}_switch_id"], item[f"{prefix}_if_index"]
             state = states.get(sid, {}).get(str(ifx), {}) if ifx else {}

@@ -73,6 +73,9 @@ def api_topology_link_delete(link_id):
     deleted = data.delete_manual_link(link_id)
     if deleted is None:
         return jsonify(ok=False, err="Связь не найдена"), 404
+    if deleted == "uplink":
+        return jsonify(ok=False, err="Связь построена из аплинка: измените или снимите аплинк на странице «Порты» "
+                                     "этого свича (родитель выбирается там же)"), 409
     if not deleted:
         return jsonify(ok=False, err="Автоматическую связь нельзя удалить: скройте её фильтром или подтвердите вручную"), 409
     return jsonify(ok=True)

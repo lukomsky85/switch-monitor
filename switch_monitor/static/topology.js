@@ -41,7 +41,7 @@ function fmtRate(value){
  }
  return Math.round(value)+' бит/с';
 }
-function sourceLabel(source){return {manual:'Вручную',lldp:'LLDP',cdp:'CDP',mac:'MAC-кандидат'}[source]||source;}
+function sourceLabel(source){return {manual:'Вручную',uplink:'Аплинк',lldp:'LLDP',cdp:'CDP',mac:'MAC-кандидат'}[source]||source;}
 function statusLabel(status){return {up:'Доступен',down:'Недоступен',unknown:'Нет данных',paused:'Пауза'}[status]||status;}
 function toast(message,error){
  var box=document.getElementById('topologyToast');
@@ -192,9 +192,9 @@ function edgeClass(edge){
  if(edge.unknown)return 'unknown';
  var classes=[];
  if(edge.links.some(function(l){return l.a_state==='down'||l.b_state==='down';}))classes.push('down');
- if(edge.links.some(function(l){return l.status==='candidate';}))classes.push('candidate');
+ if(edge.links.some(function(l){return l.status==='candidate';})&&!edge.links.some(function(l){return l.status==='confirmed';}))classes.push('candidate');
  if(edgeIssue(edge))classes.push('loaded');
- if(edge.links.some(function(l){return l.source==='manual';}))classes.push('manual');
+ if(edge.links.some(function(l){return l.source==='manual'||l.source==='uplink';}))classes.push('manual');
  return classes.join(' ');
 }
 function edgeLabel(edge){
@@ -299,6 +299,7 @@ function linkActions(link){
  var html='';
  if(link.status==='candidate')html+='<button type="button" class="btn primary" data-link-action="confirm" data-link-id="'+link.id+'">Подтвердить</button>';
  if(link.source==='manual')html+='<button type="button" class="btn danger" data-link-action="delete" data-link-id="'+link.id+'">Удалить</button>';
+ if(link.source==='uplink'&&link.owner_switch_id)html+='<a class="btn" href="'+esc(C.portsBase.replace('ID',link.owner_switch_id))+'">Изменить аплинк</a>';
  return html;
 }
 function linkDetails(link){

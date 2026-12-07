@@ -19,6 +19,51 @@ def q(sql, args=(), one=False):
         c.close()
 
 
+_TOPOLOGY_LINK_COLUMNS = ("id, a_switch_id, a_if_index, a_port, b_switch_id, b_if_index, b_port, source, "
+                          "status, confidence, evidence, dedup_key, first_seen, last_seen, confirmed_by, confirmed_at")
+
+
+def _migrate_topology_links_source(c):
+    """Добавляет источник 'uplink' в CHECK таблицы topology_links у БД, созданных старыми версиями.
+    SQLite не умеет менять CHECK через ALTER, поэтому таблица пересоздаётся одной транзакцией."""
+    row = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='topology_links'").fetchone()
+    if not row or "'uplink'" in (row[0] or ""):
+        return
+    try:
+        c.execute("BEGIN")
+        c.execute("DROP TABLE IF EXISTS topology_links_new")
+        c.execute("""
+            CREATE TABLE topology_links_new(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                a_switch_id INTEGER NOT NULL,
+                a_if_index INTEGER NOT NULL DEFAULT 0,
+                a_port TEXT NOT NULL DEFAULT '',
+                b_switch_id INTEGER NOT NULL,
+                b_if_index INTEGER NOT NULL DEFAULT 0,
+                b_port TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL CHECK(source IN ('manual','lldp','cdp','mac','uplink')),
+                status TEXT NOT NULL DEFAULT 'candidate' CHECK(status IN ('candidate','confirmed')),
+                confidence INTEGER NOT NULL DEFAULT 0,
+                evidence TEXT NOT NULL DEFAULT '',
+                dedup_key TEXT NOT NULL UNIQUE,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                confirmed_by TEXT NOT NULL DEFAULT '',
+                confirmed_at TEXT,
+                CHECK(a_switch_id < b_switch_id)
+            )""")
+        c.execute(f"INSERT INTO topology_links_new({_TOPOLOGY_LINK_COLUMNS}) "
+                  f"SELECT {_TOPOLOGY_LINK_COLUMNS} FROM topology_links")
+        c.execute("DROP TABLE topology_links")
+        c.execute("ALTER TABLE topology_links_new RENAME TO topology_links")
+        c.execute("CREATE INDEX IF NOT EXISTS topology_links_pair "
+                  "ON topology_links(a_switch_id, b_switch_id, status)")
+        c.execute("COMMIT")
+    except Exception:
+        c.execute("ROLLBACK")
+        raise
+
+
 def init_db():
     c = sqlite3.connect(DB_PATH)
     c.row_factory = sqlite3.Row
@@ -210,7 +255,7 @@ def init_db():
         b_switch_id INTEGER NOT NULL,
         b_if_index INTEGER NOT NULL DEFAULT 0,
         b_port TEXT NOT NULL DEFAULT '',
-        source TEXT NOT NULL CHECK(source IN ('manual','lldp','cdp','mac')),
+        source TEXT NOT NULL CHECK(source IN ('manual','lldp','cdp','mac','uplink')),
         status TEXT NOT NULL DEFAULT 'candidate' CHECK(status IN ('candidate','confirmed')),
         confidence INTEGER NOT NULL DEFAULT 0,
         evidence TEXT NOT NULL DEFAULT '',
@@ -223,6 +268,14 @@ def init_db():
     );
     CREATE INDEX IF NOT EXISTS topology_links_pair
         ON topology_links(a_switch_id, b_switch_id, status);
+    CREATE TABLE IF NOT EXISTS switch_uplinks(
+        switch_id INTEGER NOT NULL,
+        if_index INTEGER NOT NULL,
+        parent_id INTEGER NOT NULL,
+        parent_if_index INTEGER NOT NULL DEFAULT 0,
+        parent_port TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(switch_id, if_index)
+    );
     CREATE TABLE IF NOT EXISTS topology_neighbors(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         switch_id INTEGER NOT NULL,
@@ -252,6 +305,7 @@ def init_db():
     );
     CREATE INDEX IF NOT EXISTS uptime_log_sw ON uptime_log(switch_id, ts);
     """)
+    _migrate_topology_links_source(c)
     cols = {r[1] for r in c.execute("PRAGMA table_info(switches)")}
     for col, ddl in (("snmp_community", "TEXT"), ("snmp_version", "INTEGER DEFAULT 1"),
                      ("snmp_v3_user", "TEXT DEFAULT ''"),

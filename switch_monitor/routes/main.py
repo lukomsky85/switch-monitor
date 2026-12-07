@@ -21,6 +21,7 @@ from ..network import TRAP_STATS, mt_ports_summary
 from ..presentation import ICONS
 from ..reports import daily_report_text
 from ..security import admin_required, auth, operator_required
+from ..topology_map import sync_uplink_links
 from ..snmp import SNMP_TRAP_PORT
 from ..snmpv3 import (SnmpCredentialError, empty_v3_config, normalize_v3_config,
                       safe_v3_view)
@@ -273,6 +274,13 @@ def add():
     return redirect(url_for("index"))
 
 
+def _sync_uplink_topology():
+    try:
+        sync_uplink_links()
+    except Exception as exc:  # noqa: BLE001 — основное действие уже выполнено; карта пересоберётся при обнаружении
+        print("uplink topology sync error:", exc)
+
+
 @app.route("/delete/<int:sid>", methods=["POST"])
 @admin_required
 def delete(sid):
@@ -286,8 +294,10 @@ def delete(sid):
     q("DELETE FROM topology_neighbors WHERE switch_id=?", (sid,))
     q("UPDATE topology_neighbors SET remote_switch_id=NULL WHERE remote_switch_id=?", (sid,))
     q("DELETE FROM topology_positions WHERE switch_id=?", (sid,))
+    q("DELETE FROM switch_uplinks WHERE switch_id=? OR parent_id=?", (sid, sid))
     q("UPDATE syslog_messages SET switch_id=NULL WHERE switch_id=?", (sid,))
     q("DELETE FROM switches WHERE id=?", (sid,))
+    _sync_uplink_topology()
     return redirect(url_for("index"))
 
 
@@ -350,6 +360,7 @@ def edit(sid):
             q("UPDATE switches SET name=? WHERE id=?", (name, sid))
         uplink = re.sub(r"[^\w.\-/ ]", "", request.form.get("mt_uplink", "")).strip()[:40] or None
         q("UPDATE switches SET mt_uplink=? WHERE id=?", (uplink if ctype == "snmp" else None, sid))
+        _sync_uplink_topology()                    # родитель в карточке участвует в связях из аплинков
         flash("Изменения сохранены")
         if ctype == "snmp" and not sw["watch_ports"]:
             flash("SNMP настроен. Кнопка «Порты» в таблице позволяет выбрать порты для контроля.")

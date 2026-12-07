@@ -64,7 +64,7 @@
       <div class="topology-legend">
         <span><i class="legend-stroke"></i>LLDP/CDP</span>
         <span><i class="legend-stroke candidate"></i>MAC-кандидат</span>
-        <span><i class="legend-stroke manual"></i>Вручную</span>
+        <span><i class="legend-stroke manual"></i>Вручную / по аплинку</span>
         <span><i class="legend-stroke unknown"></i>Неизвестный</span>
       </div>
       <span>Перетаскивайте узлы; Enter открывает детали</span>
@@ -127,6 +127,7 @@ window.TOPOLOGY_CONFIG={
   positions:{{ url_for('api_topology_positions')|tojson }},
   confirmBase:{{ url_for('api_topology_link_confirm',link_id=0)|tojson|replace('0/confirm','ID/confirm') }},
   deleteBase:{{ url_for('api_topology_link_delete',link_id=0)|tojson|replace('0/delete','ID/delete') }},
+  portsBase:{{ url_for('ports',sid=0)|tojson|replace('/0','/ID') }},
   canOperator:{{ 'true' if can_operator else 'false' }}
 };
 </script>
