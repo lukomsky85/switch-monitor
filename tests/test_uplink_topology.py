@@ -188,7 +188,7 @@ def test_ports_page_preselects_saved_parent(client, auth_headers, switch_factory
                         lambda *a, **k: {3: Row(descr="Gi0/3", status=1), 24: Row(descr="Gi0/24", status=1)})
     html = client.get(f"/ports/{child['id']}", headers=auth_headers).get_data(as_text=True)
     assert f'<option value="{parent["id"]}" selected>CORE-ROUTER (192.0.2.1)</option>' in html
-    assert "Родитель из карточки: OTHER-SW" in html
+    assert "Вышестоящий из карточки: OTHER-SW" in html
     assert 'name="up_pport_24" value="49"' in html
     assert html.count('class="upl-detail"') == 2
     assert 'data-for="24">' in html and 'data-for="3" hidden' in html     # у неотмеченного порта поля скрыты
@@ -277,3 +277,71 @@ def test_topology_page_has_ports_url_and_uplink_legend(client, auth_headers):
     html = client.get("/topology", headers=auth_headers).get_data(as_text=True)
     assert 'portsBase:"/ports/ID"' in html
     assert "Вручную / по аплинку" in html
+
+
+# ---- карточка свича: одна понятная схема «вышестоящий свич» --------------------------------------
+
+def edit_page(client, auth_headers, sw):
+    return client.get(f"/edit/{sw['id']}", headers=auth_headers).get_data(as_text=True)
+
+
+def test_edit_page_summarises_uplinks_and_their_parents(client, auth_headers, switch_factory):
+    core = switch_factory(name="CORE-X", ip="192.0.2.1")
+    other = switch_factory(name="OTHER-X", ip="192.0.2.3")
+    child = switch_factory(name="ACC", ip="192.0.2.2", uplink_ports="24,25,26")
+    set_parent(child, other)
+    choose(child, 24, core, port_if=49)
+    q("INSERT INTO port_labels(switch_id, if_index, label, updated) VALUES(?,?,?,?)", (child["id"], 24, "К ядру", "t"))
+    q("UPDATE switches SET uplink_ports='24,25' WHERE id=?", (child["id"],))
+    html = edit_page(client, auth_headers, child)
+    assert "Аплинки этого свича" in html
+    assert "порт #24" in html and "«К ядру»" in html and "<b>CORE-X</b>" in html and "порт 49" in html
+    assert "порт #25" in html and "OTHER-X" in html and "вышестоящий из этой карточки" in html
+    assert "порт #26" not in html
+    assert "родитель не выбран" not in html and "Сделать вышестоящим" not in html
+
+
+def test_edit_page_warns_when_uplink_has_no_parent_at_all(client, auth_headers, switch_factory):
+    child = switch_factory(name="ACC", ip="192.0.2.2", uplink_ports="24")
+    html = edit_page(client, auth_headers, child)
+    assert "родитель не выбран — связь на карте не строится" in html
+
+
+def test_edit_page_offers_to_adopt_the_only_chosen_parent(client, auth_headers, switch_factory):
+    core = switch_factory(name="CORE-X", ip="192.0.2.1")
+    child = switch_factory(name="ACC", ip="192.0.2.2", uplink_ports="24,25")
+    choose(child, 24, core); choose(child, 25, core)
+    html = edit_page(client, auth_headers, child)
+    assert 'id="use-suggest" data-id="%d"' % core["id"] in html and "«CORE-X», а вышестоящий свич не задан" in html
+    set_parent(child, core)
+    assert "Сделать вышестоящим" not in edit_page(client, auth_headers, child)
+    # два разных родителя — однозначной подсказки нет
+    other = switch_factory(name="OTHER-X", ip="192.0.2.3")
+    q("UPDATE switches SET parent_id=NULL WHERE id=?", (child["id"],))
+    q("UPDATE switch_uplinks SET parent_id=? WHERE if_index=25", (other["id"],))
+    assert "Сделать вышестоящим" not in edit_page(client, auth_headers, child)
+
+
+def test_edit_page_structure_and_unchanged_form_fields(client, auth_headers, switch_factory):
+    sw = switch_factory(name="ACC", ip="192.0.2.2", mt_uplink="ether3")
+    html = edit_page(client, auth_headers, sw)
+    for heading in ("Основное", "Проверка доступности", "Положение в сети", "Состояние"):
+        assert f">{heading}</h4>" in html, heading
+    for field in ('name="name"', 'name="ip"', 'name="check_type"', 'name="snmp_community"',
+                  'name="parent_id"', 'name="mt_uplink"', 'name="enabled"'):
+        assert field in html, field            # имена полей формы не изменились — сохранение работает как раньше
+    assert '<details class="mt-box" open>' in html          # порт MikroTik задан — блок развёрнут
+    assert 'id="snnet"' in html and "Это порт на роутере MikroTik, а не аплинк самого свича" in html
+    assert 'type="text" value="0 мс" disabled' not in html  # задержка больше не маскируется под поле ввода
+    assert html.count("<div") == html.count("</div>")       # разметка сбалансирована
+
+
+def test_edit_page_saves_parent_and_mikrotik_port_as_before(client, auth_headers, switch_factory):
+    parent = switch_factory(name="CORE", ip="192.0.2.1")
+    sw = switch_factory(name="ACC", ip="192.0.2.2")
+    response = client.post(f"/edit/{sw['id']}", headers=auth_headers, data={
+        "name": "ACC", "ip": "192.0.2.2", "check_type": "snmp", "snmp_version": "1", "snmp_community": "public",
+        "parent_id": str(parent["id"]), "mt_uplink": "ether3", "enabled": "1"})
+    assert response.status_code == 302
+    row = q("SELECT parent_id, mt_uplink FROM switches WHERE id=?", (sw["id"],), one=True)
+    assert (row["parent_id"], row["mt_uplink"]) == (parent["id"], "ether3")

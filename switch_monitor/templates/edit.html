@@ -1,8 +1,19 @@
 {% extends "base.html" %}{% block body %}
+<style>
+.sect{margin:26px 0 4px;padding-top:16px;border-top:1px solid var(--line);font-size:12px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;color:var(--muted)}
+.sect.first{margin-top:14px;padding-top:0;border-top:0}
+.sect+small{display:block;margin-bottom:6px}
+.upl-box,.mt-box{margin:12px 0;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:color-mix(in srgb,var(--idle-bg) 45%,var(--card))}
+.upl-box ul{margin:6px 0 10px;padding-left:18px}.upl-box li{margin:3px 0}
+.mt-box>summary{cursor:pointer;font-weight:500}.mt-box[open]>summary{margin-bottom:8px}
+.hint-list{margin:4px 0 0;padding-left:18px}
+</style>
 <div class="card narrow"><h3>Редактирование свича</h3>
 <form method="post" autocomplete="off">
+<h4 class="sect first">Основное</h4>
 <label>Название</label><input name="name" value="{{ sw.name }}" required>
 <label>IP-адрес или имя хоста</label><input name="ip" value="{{ sw.ip }}" required>
+<h4 class="sect">Проверка доступности</h4>
 <label>Тип проверки</label>
 <select name="check_type" id="ct" onchange="upd()">
 <option value="ping" {% if sw.check_type == 'ping' or not sw.check_type %}selected{% endif %}>Ping (ICMP)</option>
@@ -41,21 +52,33 @@
 <small>Для v3 используются USM и UDP. noAuthNoPriv — без аутентификации и шифрования; authNoPriv — только аутентификация; authPriv — оба механизма. Секреты не включаются в экспорт.</small>
 </div>
 <small>На свиче должен быть включён SNMP и разрешён доступ с адреса этого сервера. Порты для контроля выбираются кнопкой «Порты» в таблице.</small>
+</div>
+<h4 class="sect">Положение в сети</h4>
+<label for="parent_id">Вышестоящий (родительский) свич</label>
+<select name="parent_id" id="parent_id"><option value="">— нет (корень) —</option>
+{% for c in parent_candidates %}<option value="{{ c.id }}" {% if parent_id == c.id %}selected{% endif %}>{{ c.name }} ({{ c.ip }})</option>{% endfor %}</select>
+<small>Куда этот свич подключён «вверх». Один выбор работает в двух местах:</small>
+<ul class="hint-list muted"><li><small><b>Тревоги.</b> Если вышестоящий недоступен, тревоги о падении этого свича подавляются (в журнал пишутся с пометкой «родитель недоступен»).</small></li>
+<li><small><b>Карта топологии.</b> К нему по умолчанию ведут аплинки этого свича. Другой порт или другого родителя для конкретного аплинка можно выбрать на странице «Порты».</small></li></ul>
+<div id="snnet">
+<div class="upl-box"><b>Аплинки этого свича</b>
+{% if uplink_rows %}<ul>{% for u in uplink_rows %}<li><span class="mono">порт #{{ u.if_index }}</span>{% if u.label %} «{{ u.label }}»{% endif %} →
+{% if u.kind == 'explicit' %}<b>{{ u.parent_name }}</b>{% if u.parent_port %} <span class="muted">({{ u.parent_port }})</span>{% endif %}
+{% elif u.kind == 'card' %}{{ u.parent_name }} <span class="muted">(вышестоящий из этой карточки)</span>
+{% else %}<span style="color:var(--warn)">родитель не выбран — связь на карте не строится</span>{% endif %}</li>{% endfor %}</ul>
+{% else %}<p class="muted" style="margin:6px 0 10px">Не назначены. На странице «Порты» отметьте порты, ведущие к другим свичам, — по ним строится карта топологии.</p>{% endif %}
+{% if suggest_parent %}<p style="margin:0 0 10px">У аплинков выбран «{{ suggest_parent.name }}», а вышестоящий свич не задан.
+<button type="button" class="btn" id="use-suggest" data-id="{{ suggest_parent.id }}">Сделать вышестоящим</button> <span class="muted" id="use-suggest-note"></span></p>{% endif %}
+<a class="btn" href="{{ url_for('ports', sid=sw.id) }}">Настроить аплинки на странице «Порты»</a></div>
+<details class="mt-box"{% if sw.mt_uplink %} open{% endif %}><summary>Свич не отдаёт таблицу MAC по SNMP? Порт MikroTik</summary>
 <label>Порт MikroTik, куда включён свич <span class="muted">(необязательно)</span></label>
 <input name="mt_uplink" list="mtports" value="{{ sw.mt_uplink or '' }}" placeholder="например ether3">
 <datalist id="mtports">{% for p in mt_ports %}<option value="{{ p.port }}" label="{{ p.port }} — устройств: {{ p.count }}{% if p.sample %} ({{ p.sample }}){% endif %}">{% endfor %}</datalist>
-<small>Нужно для свичей, которые не отдают таблицу MAC по SNMP (например D-Link DGS-1100): программа покажет клиентов, которых MikroTik видит на этом порту. Если оставить пустым, порт ищется автоматически.</small></div>
-<div class="row2"><div>
-<label>Родительский свич <span class="muted">(зависимости)</span></label>
-<select name="parent_id"><option value="">— нет (корень) —</option>
-{% for c in parent_candidates %}<option value="{{ c.id }}" {% if parent_id == c.id %}selected{% endif %}>{{ c.name }} ({{ c.ip }})</option>{% endfor %}</select>
-<small>Если родитель упал, тревоги о падении этого свича подавляются (в журнал пишутся с пометкой «родитель недоступен»).</small>
-</div><div>
-<label>Задержка последнего ping</label>
-<input type="text" value="{{ sw.last_latency_ms or 0 }} мс" disabled>
-<small>См. график ниже за 30 дней.</small>
-</div></div>
+<small>Это порт на роутере MikroTik, а не аплинк самого свича. Нужен только для свичей без таблицы MAC (например D-Link DGS-1100): программа покажет клиентов, которых MikroTik видит на этом порту. Если оставить пустым, порт ищется автоматически. На карту и на родителей не влияет.</small></details>
+</div>
+<h4 class="sect">Состояние</h4>
 <label class="chk"><input type="checkbox" name="enabled" {% if sw.enabled %}checked{% endif %}> Мониторинг включён</label>
+<p class="muted" style="margin:6px 0"><small>Последний ping: <b>{{ sw.last_latency_ms or 0 }} мс</b> · график за 30 дней ниже.</small></p>
 <small>Если изменить адрес, тип проверки, родителя или включение, статус сбросится и будет определён заново.</small><br><br>
 <button class="primary">Сохранить</button> <a class="btn" href="{{ url_for('index') }}">Отмена</a></form></div>
 
@@ -91,10 +114,13 @@ function upd(){var t=document.getElementById('ct').value;
 document.getElementById('pw').style.display=(t=='ping')?'none':'block';
 document.getElementById('pl').textContent=(t=='tcp')?'TCP-порт':'UDP-порт SNMP (пусто = 161)';
 document.getElementById('sn').style.display=(t=='snmp')?'block':'none';
+document.getElementById('snnet').style.display=(t=='snmp')?'block':'none';
 var v3=t=='snmp'&&document.getElementById('sv').value=='3';
 document.getElementById('v3cfg').style.display=v3?'block':'none';
 document.getElementById('v12').style.display=v3?'none':'block';updV3();}
 upd();
+var useSuggest=document.getElementById('use-suggest');
+if(useSuggest)useSuggest.addEventListener('click',function(){document.getElementById('parent_id').value=this.dataset.id;document.getElementById('use-suggest-note').textContent='Выбрано — нажмите «Сохранить».';});
 document.getElementById('snmp-test').addEventListener('click',async function(){
 var out=document.getElementById('snmp-test-result'),button=this;button.disabled=true;out.textContent='Проверка…';
 try{var response=await fetch('{{ url_for("ports_diag", sid=sw.id) }}?connection=1',{headers:{'Accept':'application/json'}});

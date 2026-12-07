@@ -17,7 +17,7 @@ from ..db import encrypt_setting, get_settings, now, q
 from ..extensions import app
 from ..incidents import close_incidents_for_switch
 from ..monitoring import CHECK_LOCK, cycle, monitor_health, switch_list
-from ..network import TRAP_STATS, mt_ports_summary
+from ..network import TRAP_STATS, mt_ports_summary, parse_port_list
 from ..presentation import ICONS
 from ..reports import daily_report_text
 from ..security import admin_required, auth, operator_required
@@ -301,6 +301,32 @@ def delete(sid):
     return redirect(url_for("index"))
 
 
+def _uplink_summary(sw, candidates):
+    """Сводка аплинков для карточки свича и подсказка «сделать вышестоящим», если родитель задан только у портов."""
+    names = {r["id"]: r["name"] for r in q("SELECT id, name FROM switches")}
+    explicit = {r["if_index"]: r for r in q("SELECT * FROM switch_uplinks WHERE switch_id=?", (sw["id"],))}
+    labels = {r["if_index"]: r["label"] for r in q("SELECT if_index, label FROM port_labels WHERE switch_id=?", (sw["id"],))}
+    rows = []
+    for ifx in sorted(parse_port_list(sw["uplink_ports"])):
+        chosen = explicit.get(ifx)
+        if chosen and chosen["parent_id"] in names:
+            kind, parent_name = "explicit", names[chosen["parent_id"]]
+            parent_port = chosen["parent_port"] or (f"порт {chosen['parent_if_index']}" if chosen["parent_if_index"] else "")
+        elif sw["parent_id"] in names:
+            kind, parent_name, parent_port = "card", names[sw["parent_id"]], ""
+        else:
+            kind, parent_name, parent_port = "none", "", ""
+        rows.append({"if_index": ifx, "label": labels.get(ifx, ""), "kind": kind,
+                     "parent_name": parent_name, "parent_port": parent_port})
+    suggest = None
+    chosen_parents = {r["parent_id"] for r in explicit.values() if r["parent_id"] in names}
+    if sw["parent_id"] is None and len(chosen_parents) == 1:
+        pid = next(iter(chosen_parents))
+        if any(c["id"] == pid for c in candidates):
+            suggest = {"id": pid, "name": names[pid]}
+    return rows, suggest
+
+
 @app.route("/edit/<int:sid>", methods=["GET", "POST"])
 @admin_required
 def edit(sid):
@@ -386,8 +412,10 @@ def edit(sid):
     if len(pts) > 300:
         step = len(pts) // 300
         pts = pts[::step]
+    uplink_rows, suggest_parent = _uplink_summary(sw, candidates)
     return render_template("edit.html", sw=sw, v3=safe_v3_view(sw), mt_ports=mt_ports_summary(),
                            parent_candidates=candidates, parent_id=sw["parent_id"],
+                           uplink_rows=uplink_rows, suggest_parent=suggest_parent,
                            uptime_pct=uptime_pct, avg_lat=avg_lat, uptime_pts=pts,
                            total_pts=total)
 
