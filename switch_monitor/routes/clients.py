@@ -10,7 +10,7 @@ import re
 from ..config import TS_FMT
 from ..db import get_settings, now, q
 from ..extensions import app
-from ..network import norm_mac
+from ..network import NOT_UPLINK_SQL, norm_mac
 from ..oui import oui_lookup
 from ..presentation import ICONS
 from ..security import admin_required, auth
@@ -170,12 +170,15 @@ def search():
         if conditions:
             # Двухшаговый поиск: сначала уникальные MAC, потом свежайшая запись каждого
             if mac_q:
-                macs_sql = "SELECT DISTINCT mac FROM port_clients WHERE mac=?"
+                macs_sql = ("SELECT DISTINCT p.mac FROM port_clients p "
+                            "LEFT JOIN switches s ON s.id = p.switch_id "
+                            "WHERE p.mac=? AND " + NOT_UPLINK_SQL)
                 macs_args = [mac_q]
             else:
                 macs_sql = ("SELECT DISTINCT p.mac FROM port_clients p "
                             "LEFT JOIN clients c ON c.mac = p.mac "
-                            "WHERE " + " OR ".join(conditions))
+                            "LEFT JOIN switches s ON s.id = p.switch_id "
+                            "WHERE (" + " OR ".join(conditions) + ") AND " + NOT_UPLINK_SQL)
                 macs_args = args
             try:
                 matching_macs = [r["mac"] for r in q(macs_sql, macs_args)]
@@ -186,7 +189,8 @@ def search():
                           "FROM port_clients p "
                           "LEFT JOIN clients c ON c.mac = p.mac "
                           "LEFT JOIN switches s ON s.id = p.switch_id "
-                          "WHERE p.mac = ? ORDER BY p.last_seen DESC LIMIT 1", (mac,), one=True)
+                          "WHERE p.mac = ? AND " + NOT_UPLINK_SQL + " "
+                          "ORDER BY p.last_seen DESC LIMIT 1", (mac,), one=True)
                     if not r:
                         continue
                     d = dict(r)

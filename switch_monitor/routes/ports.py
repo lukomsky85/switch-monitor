@@ -9,10 +9,10 @@ from flask import url_for
 import re
 import sqlite3
 from ..cluster import cluster_am_i_primary
-from ..config import DB_PATH, MAX_IF_INDEX, MAX_WATCH_PORTS, PORT_LABEL_MAX, TS_FMT
+from ..config import DB_PATH, HIST_MAX_PER_PORT, MAX_IF_INDEX, MAX_WATCH_PORTS, PORT_LABEL_MAX, TS_FMT
 from ..db import get_settings, now, q
 from ..extensions import app
-from ..network import OID_IFPHYS, _ip_key, behind_switch, diag_verdict, get_fdb, mt_ports_summary, record_behind, snmp_diag, switch_macs, switch_macs_guess, update_clients
+from ..network import OID_IFPHYS, _ip_key, behind_switch, diag_verdict, get_fdb, manual_uplinks, mt_ports_summary, parse_port_list, record_behind, snmp_diag, switch_macs, switch_macs_guess, update_clients
 from ..security import admin_required, auth, role
 from ..snmp import snmp_walk_ifaces, traffic_rates
 
@@ -27,6 +27,12 @@ def ports(sid):
         sel = sorted({int(x) for x in request.form.getlist("p")
                       if x.isdigit() and 0 < int(x) <= MAX_IF_INDEX})[:MAX_WATCH_PORTS]
         new_watch = ",".join(map(str, sel)) or None
+        # Аплинки меняем только если форма их прислала (маркер u_present): старая страница/скрипт не сотрёт выбор.
+        uplinks_posted = request.form.get("u_present") == "1"
+        new_uplinks = sorted({int(x) for x in request.form.getlist("u")
+                              if x.isdigit() and 0 < int(x) <= MAX_IF_INDEX})[:MAX_WATCH_PORTS]
+        old_uplinks = parse_port_list(sw["uplink_ports"])
+        added_uplinks = [x for x in new_uplinks if x not in old_uplinks] if uplinks_posted else []
         submitted = {}
         for key, value in request.form.items():
             m = re.fullmatch(r"label_([1-9]\d{0,9})", key)
@@ -53,6 +59,14 @@ def ports(sid):
                           (new_watch, sid))
             else:
                 c.execute("UPDATE switches SET watch_ports=? WHERE id=?", (new_watch, sid))
+            if uplinks_posted:
+                c.execute("UPDATE switches SET uplink_ports=? WHERE id=?",
+                          (",".join(map(str, new_uplinks)) or None, sid))
+                for ifx in added_uplinks:
+                    # То, что раньше записали как «клиентов» этого порта, — транзитные MAC: убираем,
+                    # иначе поиск и детекция петель продолжат на них ссылаться.
+                    c.execute("DELETE FROM port_clients WHERE switch_id=? AND if_index=?", (sid, ifx))
+                    c.execute("DELETE FROM mac_moves WHERE switch_id=? AND if_index=?", (sid, ifx))
             for ifx, label in submitted.items():
                 if label:
                     c.execute("INSERT INTO port_labels(switch_id, if_index, label, updated) "
@@ -68,7 +82,8 @@ def ports(sid):
         finally:
             c.close()
         flash(f"Контролируемых портов: {len(sel)}; пользовательских подписей: "
-              f"{sum(bool(x) for x in submitted.values())}")
+              f"{sum(bool(x) for x in submitted.values())}"
+              + (f"; аплинков: {len(new_uplinks)}" if uplinks_posted else ""))
         return redirect(url_for("ports", sid=sid) if submitted else url_for("index"))
     try:
         rows = snmp_walk_ifaces(sw["ip"], sw["snmp_community"] or "public", sw["port"] or 161,
@@ -80,7 +95,8 @@ def ports(sid):
     labels = {r["if_index"]: r["label"]
               for r in q("SELECT if_index, label FROM port_labels WHERE switch_id=?", (sid,))}
     return render_template("ports.html", sw=sw, rows=sorted(rows.items()), err=err,
-                           watched=watched, labels=labels, label_max=PORT_LABEL_MAX)
+                           watched=watched, labels=labels, label_max=PORT_LABEL_MAX,
+                           uplinks=parse_port_list(sw["uplink_ports"]), config_hist_max=HIST_MAX_PER_PORT)
 
 
 @app.route("/ports/<int:sid>/uplink", methods=["POST"])
@@ -172,7 +188,11 @@ def ports_macs(sid):
                     "ip": c["ip"] if c else "", "name": c["name"] if c else "",
                     "comment": c["comment"] if c else "", "moved_to": here.get(r["mac"])})
     mt_err = s.get("mt_last_error", "")
+    manual = manual_uplinks(sid)
+    auto = sorted(ifx for ifx, items in fdb["ports"].items()
+                  if ifx and len(items) > HIST_MAX_PER_PORT and ifx not in manual)
     return jsonify(ok=True, mode=mode, note=note, ports=out, was=was, history=(s["mac_history"] == "1"),
+                   uplinks=sorted(manual), auto_uplinks=auto, uplink_threshold=HIST_MAX_PER_PORT,
                    total=fdb["total"], partial=fdb["partial"],
                    mt=("off" if not mt_on else ("error" if mt_err else "ok")),
                    mt_last=s.get("mt_last", ""), mt_err=mt_err)

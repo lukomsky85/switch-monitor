@@ -7,7 +7,7 @@ import time
 from .cluster import cluster_am_i_primary
 from .config import TS_FMT
 from .db import get_settings, now, q
-from .network import LOOP_QUIET, _client_label, _switch_label
+from .network import LOOP_QUIET, NOT_UPLINK_SQL, _client_label, _switch_label
 from .notifications import build_proxies, notify, send_telegram
 from .oui import oui_lookup
 from .state import task_heartbeat
@@ -70,14 +70,17 @@ def tg_command_find(query):
     mac_q = _norm_mac_query(q_str)
     # Шаг 1: находим уникальные MAC, соответствующие запросу
     if mac_q:
-        macs = [r["mac"] for r in q("SELECT DISTINCT mac FROM port_clients WHERE mac=?", (mac_q,))]
+        macs = [r["mac"] for r in q(
+            "SELECT DISTINCT p.mac FROM port_clients p LEFT JOIN switches s ON s.id = p.switch_id "
+            "WHERE p.mac=? AND " + NOT_UPLINK_SQL, (mac_q,))]
     else:
         like = f"%{q_str.lower()}%"
         macs = [r["mac"] for r in q(
             "SELECT DISTINCT p.mac FROM port_clients p "
             "LEFT JOIN clients c ON c.mac = p.mac "
-            "WHERE LOWER(c.ip) LIKE ? OR LOWER(c.name) LIKE ? OR LOWER(c.comment) LIKE ? "
-            "LIMIT 5", (like, like, like))]
+            "LEFT JOIN switches s ON s.id = p.switch_id "
+            "WHERE (LOWER(c.ip) LIKE ? OR LOWER(c.name) LIKE ? OR LOWER(c.comment) LIKE ?) "
+            "AND " + NOT_UPLINK_SQL + " LIMIT 5", (like, like, like))]
     if not macs:
         return f"Ничего не найдено по «{q_str}»."
     # Шаг 2: для каждого MAC берём только свежайшую запись
@@ -88,7 +91,8 @@ def tg_command_find(query):
               "FROM port_clients p "
               "LEFT JOIN clients c ON c.mac = p.mac "
               "LEFT JOIN switches s ON s.id = p.switch_id "
-              "WHERE p.mac = ? ORDER BY p.last_seen DESC LIMIT 1", (mac,), one=True)
+              "WHERE p.mac = ? AND " + NOT_UPLINK_SQL + " "
+              "ORDER BY p.last_seen DESC LIMIT 1", (mac,), one=True)
         if not r:
             continue
         who = " ".join(x for x in (r["comment"] or r["name"] or "", r["ip"] or "", f"[{r['mac']}]") if x)

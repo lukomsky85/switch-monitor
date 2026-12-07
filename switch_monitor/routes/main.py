@@ -12,7 +12,7 @@ import json
 import re
 import sqlite3
 from ..cluster import cluster_am_i_primary
-from ..config import CLUSTER_NODE_ID, CONFIG_FIELDS, DB_PATH, DEFAULTS, HOST_RE, MT_ENCODINGS, TS_FMT
+from ..config import CLUSTER_NODE_ID, CONFIG_FIELDS, DB_PATH, DEFAULTS, HOST_RE, MAX_IF_INDEX, MT_ENCODINGS, TS_FMT
 from ..db import encrypt_setting, get_settings, now, q
 from ..extensions import app
 from ..incidents import close_incidents_for_switch
@@ -77,12 +77,14 @@ def import_config(data, mode, with_settings):
                 raise ValueError
             if ctype == "ping":
                 port = None
-            comm = ver = watch = None
+            comm = ver = watch = up_ports = None
             if ctype == "snmp":
                 ver = 0 if str(it.get("snmp_version", 1)) == "0" else 3 if str(it.get("snmp_version", 1)) == "3" else 1
                 comm = (str(it.get("snmp_community") or "public").strip() or "public") if ver != 3 else None
                 watch = ",".join(str(int(x)) for x in str(it.get("watch_ports") or "").split(",")
                                  if x.strip().isdigit()) or None
+                up_ports = ",".join(str(int(x)) for x in str(it.get("uplink_ports") or "").split(",")
+                                    if x.strip().isdigit() and 0 < int(x) <= MAX_IF_INDEX) or None
             else:
                 ver = 1
             v3 = normalize_v3_config({
@@ -95,7 +97,7 @@ def import_config(data, mode, with_settings):
             enabled = 0 if str(it.get("enabled", 1)).lower() in ("0", "false") else 1
             uplink = re.sub(r"[^\w.\-/ ]", "", str(it.get("mt_uplink") or "")).strip()[:40] or None
             clean.append((str(it.get("name") or ip).strip()[:100], ip, ctype, port, enabled,
-                          comm, ver, watch, uplink, *v3.values()))
+                          comm, ver, watch, uplink, up_ports, *v3.values()))
         except (KeyError, ValueError, TypeError, AttributeError, SnmpCredentialError):
             bad += 1
     added = skipped = 0
@@ -112,9 +114,9 @@ def import_config(data, mode, with_settings):
                 continue
             seen.add(key)
             c.execute("INSERT INTO switches(name, ip, check_type, port, enabled, snmp_community, "
-                      "snmp_version, watch_ports, mt_uplink, snmp_v3_user, snmp_v3_level, "
+                      "snmp_version, watch_ports, mt_uplink, uplink_ports, snmp_v3_user, snmp_v3_level, "
                       "snmp_v3_auth_protocol, snmp_v3_auth_key, snmp_v3_priv_protocol, "
-                      "snmp_v3_priv_key, snmp_v3_context) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+                      "snmp_v3_priv_key, snmp_v3_context) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
             added += 1
         st = data.get("settings")
         if with_settings and isinstance(st, dict):

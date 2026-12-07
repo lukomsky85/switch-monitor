@@ -4,6 +4,7 @@
 <p><small class="muted">Своя подпись сохраняется в Switch Monitor и не зависит от таблицы MAC. Она заменяет описание SNMP в интерфейсе и уведомлениях; пустое поле удаляет подпись. Сохраняются подписи и контролируемые порты общей кнопкой внизу.</small></p>
 {% if err %}<p class="dn">Не удалось получить список интерфейсов: {{ err }}</p>{% endif %}
 <form method="post"><fieldset {% if not can_operator %}disabled{% endif %} style="border:0;padding:0;margin:0;min-width:0">
+<input type="hidden" name="u_present" value="1">
 <p><button type="button" class="btn" onclick="sel(function(c){return true})">Отметить все</button>
 <button type="button" class="btn" onclick="sel(function(c){return c.dataset.up==='1'})">Только поднятые (up)</button>
 <button type="button" class="btn" onclick="sel(function(c){return false})">Снять все</button></p>
@@ -12,17 +13,19 @@
 <button type="button" class="btn" onclick="diag()">{{ icon('activity') }} Диагностика</button>
 <span class="muted" id="mtinfo"></span></div>
 <div id="diag"></div>
-<div class="scroll"><table id="ptab"><thead><tr><th>Следить</th><th>№ (ifIndex)</th><th>Интерфейс</th><th>Своя подпись</th><th>Сейчас</th><th>Трафик / ошибки</th><th>Клиенты: MAC · IP · имя</th></tr></thead><tbody>
-<tr id="behindrow" class="hid"><td></td><td class="mono">—</td><td><b>Весь свич</b><div class="muted"><small>данные MikroTik</small></div></td><td></td><td></td><td></td><td class="cl" data-if="0"><span class="muted">…</span></td></tr>
+<div class="scroll"><table id="ptab"><thead><tr><th>Следить</th><th title="Порт к другому свичу: MAC за ним не считаются клиентами">Аплинк / транк</th><th>№ (ifIndex)</th><th>Интерфейс</th><th>Своя подпись</th><th>Сейчас</th><th>Трафик / ошибки</th><th>Клиенты: MAC · IP · имя</th></tr></thead><tbody>
+<tr id="behindrow" class="hid"><td></td><td></td><td class="mono">—</td><td><b>Весь свич</b><div class="muted"><small>данные MikroTik</small></div></td><td></td><td></td><td></td><td class="cl" data-if="0"><span class="muted">…</span></td></tr>
 {% for idx, r in rows %}<tr>
 <td><input type="checkbox" name="p" value="{{ idx }}" data-up="{{ 1 if r.status == 1 else 0 }}" {% if idx in watched %}checked{% endif %}></td>
+<td><input type="checkbox" name="u" value="{{ idx }}" aria-label="Порт {{ idx }} — аплинк или транк" {% if idx in uplinks %}checked{% endif %}></td>
 <td class="mono">{{ idx }}</td><td><b class="port-title">{{ labels.get(idx) or r.descr }}</b>{% if labels.get(idx) %}<div class="muted"><small>SNMP: {{ r.descr }}</small></div>{% endif %}</td>
 <td><input type="text" name="label_{{ idx }}" value="{{ labels.get(idx, '') }}" maxlength="{{ label_max }}" placeholder="Например, кабинет 12" aria-label="Подпись порта {{ idx }}" style="min-width:180px"></td>
 <td>{% if r.status == 1 %}<span class="pill up">{{ icon('check-circle') }}up</span>{% else %}<span class="pill down">{{ icon('x-circle') }}down</span>{% endif %}</td>
 <td class="ct" data-if="{{ idx }}"><span class="muted">—</span></td>
 <td class="cl" data-if="{{ idx }}"><span class="muted">…</span></td></tr>
-{% else %}<tr><td colspan="7" class="empty">Интерфейсы не получены</td></tr>{% endfor %}</tbody></table></div>
+{% else %}<tr><td colspan="8" class="empty">Интерфейсы не получены</td></tr>{% endfor %}</tbody></table></div>
 <p><small>Отметьте порты (аплинки, важные устройства): при их падении или подъёме придёт уведомление в Telegram. Не больше 64. Подпись может быть задана даже при пустой MAC-таблице.</small></p>
+<p><small><b>Аплинк / транк.</b> Отметьте порты, ведущие к другим свичам, если свич отдаёт неверную или неполную таблицу MAC. MAC за такими портами показываются здесь, но не записываются как клиенты: не попадают в историю, поиск, уведомления «новое устройство / переехало» и детекцию петель. Ранее записанная история этих портов при сохранении удаляется. Порты с очень большим числом MAC определяются как аплинки автоматически (порог {{ config_hist_max }}), для остальных используйте этот флажок.</small></p>
 {% if can_operator %}<button class="primary">Сохранить</button>{% endif %} <a class="btn" href="{{ url_for('index') }}">Назад</a></fieldset></form></div>
 <script>function sel(f){document.querySelectorAll('input[name=p]').forEach(function(c){c.checked=f(c);});}
 var MURL='{{ url_for("ports_macs", sid=sw.id) }}';
@@ -31,7 +34,8 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){retur
 function cli(c){var n=c.comment||c.name;
 return '<div class="cli"><span class="mono">'+esc(c.mac)+'</span>'+(c.ip?' <b>'+esc(c.ip)+'</b>':'')+(n?' <span>'+esc(n)+'</span>':'')+(c.name&&c.comment?' <small class="muted">('+esc(c.name)+')</small>':'')+(c.vlan?' <small class="muted">VLAN '+c.vlan+'</small>':'')+'</div>';}
 function fdt(t){return t?t.slice(8,10)+'.'+t.slice(5,7)+' '+t.slice(11,16):'';}
-function pd(i){var td=document.querySelector('td.cl[data-if="'+i+'"]'),t=td&&td.parentNode.cells[2].querySelector('.port-title');return t?t.textContent.trim():'#'+i;}
+function pd(i){var td=document.querySelector('td.cl[data-if="'+i+'"]'),t=td&&td.parentNode.querySelector('.port-title');return t?t.textContent.trim():'#'+i;}
+function markUp(k){var c=document.querySelector('input[name=u][value="'+k+'"]');if(c){c.checked=true;document.getElementById('mtinfo').innerHTML+=' · <span class="mv">порт '+esc(k)+' отмечен как аплинк — нажмите «Сохранить»</span>';}}
 function wcli(c){var n=c.comment||c.name;
 return '<div class="cli off"><span class="mono">'+esc(c.mac)+'</span>'+(c.ip?' <b>'+esc(c.ip)+'</b>':'')+(n?' <span>'+esc(n)+'</span>':'')+' <small>· '+fdt(c.first)+' → '+fdt(c.last)+(c.moved_to?' · <span class="mv">сейчас на порту '+esc(pd(c.moved_to))+'</span>':'')+'</small></div>';}
 function diag(){var box=document.getElementById('diag');box.innerHTML='<p class="muted">проверяю свич…</p>';
@@ -52,9 +56,13 @@ d.mt_ports.forEach(function(p){b+='<button type="button" class="btn" style="marg
 info.innerHTML+=b+'</div>';}
 document.querySelectorAll('td.cl').forEach(function(td){td.innerHTML='<span class="muted">—</span>';});return;}
 if(d.mode==='mikrotik')document.getElementById('behindrow').classList.remove('hid');
+var UP=(d.uplinks||[]).map(String),AUTO=(d.auto_uplinks||[]).map(String);
 document.querySelectorAll('td.cl').forEach(function(td){var k=td.dataset['if'],l=d.ports[k]||[],w=(d.was||{})[k]||[];
 var cb=td.parentNode.querySelector('input[name=p]'),down=cb&&cb.dataset.up==='0';
+if(UP.indexOf(k)>-1){td.innerHTML='<span class="chip" title="Назначен вручную">аплинк / транк</span> <span class="muted">MAC за портом: '+l.length+' — не записываются как клиенты</span>'+(l.length?'<details><summary>показать MAC</summary>'+l.map(cli).join('')+'</details>':'');return;}
 var h=l.length>6?'<details><summary>'+l.length+' устройств'+(l.length>=20?' (похоже на аплинк)':'')+'</summary>'+l.map(cli).join('')+'</details>':l.map(cli).join('');
+if(AUTO.indexOf(k)>-1)h+='<div><span class="chip" title="Порт не пишется в историю клиентов: слишком много MAC">определён как аплинк автоматически</span></div>';
+else if(l.length>=20)h+='<div><button type="button" class="btn" data-k="'+esc(k)+'" onclick="markUp(this.dataset.k)">Отметить как аплинк</button></div>';
 if(!l.length&&!w.length)h='<span class="muted">—</span>';
 else if(!l.length)h='<div class="muted">сейчас никого</div>';
 if(w.length)h+='<details class="wasd"'+(down||!l.length?' open':'')+'><summary>были подключены ('+w.length+')</summary>'+w.map(wcli).join('')+'</details>';

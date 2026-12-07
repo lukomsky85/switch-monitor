@@ -264,6 +264,8 @@ def init_db():
                      ("watch_ports", "TEXT"), ("port_state", "TEXT"), ("last_uptime", "INTEGER"),
                      ("last_error", "TEXT"), ("snmp_warn", "INTEGER DEFAULT 0"),
                      ("snmp_fail", "INTEGER DEFAULT 0"), ("mt_uplink", "TEXT"),
+                     # ручные аплинки/транки: ifIndex через запятую, MAC за ними не считаются клиентами
+                     ("uplink_ports", "TEXT"),
                      # v3: зависимости и обслуживание
                      ("parent_id", "INTEGER"), ("maintenance_until", "TEXT"),
                      ("last_latency_ms", "INTEGER"),

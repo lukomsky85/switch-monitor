@@ -11,7 +11,7 @@ import sqlite3
 import ssl
 import time
 from .cluster import cluster_am_i_primary
-from .config import DB_PATH, HIST_MAX_PER_PORT, TS_FMT
+from .config import DB_PATH, HIST_MAX_PER_PORT, MAX_IF_INDEX, TS_FMT
 from .db import get_settings, now, q, set_setting
 from .notifications import notify
 from .oui import oui_lookup
@@ -70,8 +70,24 @@ def _port_descr(sid, ifx):
     return f"#{ifx}"
 
 
+# Условие для запросов к port_clients p + switches s: строки с портов, назначенных аплинком вручную, — не клиенты.
+NOT_UPLINK_SQL = "NOT (',' || COALESCE(s.uplink_ports,'') || ',' LIKE '%,' || p.if_index || ',%')"
+
+
+def parse_port_list(value):
+    """'3, 24,x' -> {3, 24}: ifIndex из текстового поля свича (watch_ports / uplink_ports)."""
+    return {int(x) for x in str(value or "").split(",") if x.strip().isdigit() and 0 < int(x) <= MAX_IF_INDEX}
+
+
+def manual_uplinks(sid):
+    """Порты свича, которые оператор назначил аплинком/транком вручную."""
+    row = q("SELECT uplink_ports FROM switches WHERE id=?", (sid,), one=True)
+    return parse_port_list(row["uplink_ports"]) if row else set()
+
+
 def record_fdb(sid, fdb):
-    """Запоминает, какие MAC видны на каких портах. Порты-аплинки (много MAC) пропускаем.
+    """Запоминает, какие MAC видны на каких портах. Аплинки пропускаем: назначенные вручную
+    (если свич отдаёт неверную таблицу или у транка мало MAC) и определённые автоматически (много MAC).
     Заодно детектим новые MAC и переехавшие между портами — шлём уведомления."""
     s = get_settings()
     if s["mac_history"] != "1":
@@ -84,10 +100,11 @@ def record_fdb(sid, fdb):
     since_new = (datetime.now() - timedelta(hours=new_quiet_h)).strftime(TS_FMT)
     moved_cutoff = time.time() - moved_quiet_m * 60
     sw_label = _switch_label(sid) if (notify_new or notify_moved) else ""
+    manual = manual_uplinks(sid)
     c = sqlite3.connect(DB_PATH, timeout=10)
     try:
         for ifx, items in fdb["ports"].items():
-            if len(items) > HIST_MAX_PER_PORT:
+            if len(items) > HIST_MAX_PER_PORT or int(ifx) in manual:
                 continue
             for mac, vlan in items:
                 # Текущее положение MAC в port_clients (последнее известное)

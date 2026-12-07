@@ -212,6 +212,6 @@ MAX_IF_INDEX = 2147483647
 
 
 CONFIG_FIELDS = ("name", "ip", "check_type", "port", "enabled",
-                 "snmp_community", "snmp_version", "watch_ports", "mt_uplink",
+                 "snmp_community", "snmp_version", "watch_ports", "mt_uplink", "uplink_ports",
                  "snmp_v3_user", "snmp_v3_level", "snmp_v3_auth_protocol",
                  "snmp_v3_priv_protocol", "snmp_v3_context")
