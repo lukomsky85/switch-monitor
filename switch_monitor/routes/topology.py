@@ -70,14 +70,30 @@ def api_topology_link_confirm(link_id):
 @app.route("/api/topology/links/<int:link_id>/delete", methods=["POST"])
 @operator_required
 def api_topology_link_delete(link_id):
-    deleted = data.delete_manual_link(link_id)
-    if deleted is None:
+    """Ручная связь удаляется, неподтверждённая (кандидат) скрывается и не возвращается при опросе."""
+    result = data.remove_link(link_id, g.current_user["username"])
+    if result is None:
         return jsonify(ok=False, err="Связь не найдена"), 404
-    if deleted == "uplink":
+    if result == "uplink":
         return jsonify(ok=False, err="Связь построена из аплинка: измените или снимите аплинк на странице «Порты» "
                                      "этого свича (родитель выбирается там же)"), 409
-    if not deleted:
-        return jsonify(ok=False, err="Автоматическую связь нельзя удалить: скройте её фильтром или подтвердите вручную"), 409
+    if result is False:
+        return jsonify(ok=False, err="Подтверждённую автоматическую связь (LLDP/CDP или подтверждённый MAC) "
+                                     "удалить нельзя: скройте её фильтром или добавьте ручную связь"), 409
+    return jsonify(ok=True, action=result)
+
+
+@app.route("/api/topology/links/dismiss-candidates", methods=["POST"])
+@operator_required
+def api_topology_dismiss_candidates():
+    return jsonify(ok=True, dismissed=data.dismiss_all_candidates(g.current_user["username"]))
+
+
+@app.route("/api/topology/ignored/<int:ignored_id>/restore", methods=["POST"])
+@operator_required
+def api_topology_ignored_restore(ignored_id):
+    if not data.restore_ignored(ignored_id):
+        return jsonify(ok=False, err="Скрытая связь не найдена"), 404
     return jsonify(ok=True)
 
 

@@ -12,6 +12,9 @@ var positions={},allNodes=[],allEdges=[],realNames={};
 var selected=null,filter='all',zoom=1,drag=null,loading=null,toastTimer=null;
 var selectionStorage='switch-monitor.topology.devices.v1';
 var visibleSelection=readSelection(),pendingSelection=null,discoveryPolling=false;
+var baseTitle=document.title,prevLost=null,freshDown={},blinkKey='switch-monitor.topology.blink.v1';
+var blinkOn=(function(){try{return window.localStorage.getItem(blinkKey)!=='0';}catch(ignore){return true;}})();
+function isLost(n){return n.status==='down'&&n.enabled&&!n.maintenance&&!n.parent_down&&!n.unknown;}
 
 function esc(value){
  return String(value==null?'':value).replace(/[&<>"']/g,function(c){
@@ -227,10 +230,12 @@ function renderMap(){
   viewport.appendChild(el('text',{x:600,y:450,'text-anchor':'middle',fill:'var(--muted)','font-size':13},visibleSelection&&visibleSelection.size===0?'Откройте «Устройства на карте» и примените выбор':'Измените фильтр или набор устройств'));
   return;
  }
+ var lost={};
+ allNodes.forEach(function(n){if(isLost(n))lost[n.key]=true;});
  view.edges.forEach(function(edge){
   var a=positions[edge.aKey],b=positions[edge.bKey];
   if(!a||!b)return;
-  var cls=edgeClass(edge),group=el('g',{class:'topology-edge '+cls+(selected&&selected.type==='edge'&&selected.key===edge.key?' selected':''),tabindex:'0',role:'button','aria-label':edgeLabel(edge),'data-edge':edge.key});
+  var cls=edgeClass(edge)+((lost[edge.aKey]||lost[edge.bKey])?' lost':''),group=el('g',{class:'topology-edge '+cls+(selected&&selected.type==='edge'&&selected.key===edge.key?' selected':''),tabindex:'0',role:'button','aria-label':edgeLabel(edge),'data-edge':edge.key});
   group.appendChild(el('line',{x1:a.x,y1:a.y,x2:b.x,y2:b.y,class:'edge-hit'}));
   group.appendChild(el('line',{x1:a.x,y1:a.y,x2:b.x,y2:b.y,class:'edge-line'}));
   group.appendChild(el('text',{x:(a.x+b.x)/2,y:(a.y+b.y)/2-8,'text-anchor':'middle'},edgeLabel(edge)));
@@ -241,6 +246,8 @@ function renderMap(){
  view.nodes.forEach(function(node){
   var p=positions[node.key],classes=['topology-node'];
   if(node.status==='down')classes.push('down');
+   if(lost[node.key]){classes.push('lost');if(freshDown[node.key]&&Date.now()-freshDown[node.key]<30000)classes.push('fresh');}
+   else if(node.status==='down'&&(node.maintenance||node.parent_down))classes.push('maint');
   if(node.loop)classes.push('loop');
   if(node.unknown)classes.push('unknown');
   if(selected&&selected.type==='node'&&selected.key===node.key)classes.push('selected');
@@ -299,6 +306,7 @@ function linkActions(link){
  var html='';
  if(link.status==='candidate')html+='<button type="button" class="btn primary" data-link-action="confirm" data-link-id="'+link.id+'">Подтвердить</button>';
  if(link.source==='manual')html+='<button type="button" class="btn danger" data-link-action="delete" data-link-id="'+link.id+'">Удалить</button>';
+ else if(link.status==='candidate')html+='<button type="button" class="btn danger" data-link-action="delete" data-link-kind="hide" data-link-id="'+link.id+'" title="Скрыть неподтверждённую связь; вернуть можно в разделе «Скрытые связи»">Скрыть</button>';
  if(link.source==='uplink'&&link.owner_switch_id)html+='<a class="btn" href="'+esc(C.portsBase.replace('ID',link.owner_switch_id))+'">Изменить аплинк</a>';
  return html;
 }
@@ -369,6 +377,8 @@ function renderSummary(){
  document.getElementById('metricCandidates').textContent=c.candidates||0;
  document.getElementById('metricUnknown').textContent=c.unknown||0;
  document.getElementById('metricLoops').textContent=c.loops||0;
+ var dismissAll=document.getElementById('dismissAllBtn');
+ if(dismissAll){dismissAll.hidden=!(c.candidates>0);dismissAll.textContent='Скрыть все кандидаты ('+(c.candidates||0)+')';}
 }
 function renderDiscovery(){
  var d=data.discovery||{},panel=document.getElementById('discoveryPanel'),summary=document.getElementById('discoverySummary'),body=document.getElementById('discoveryBody');
@@ -408,6 +418,8 @@ function renderDeviceList(){
 }
 function render(){
  renderSummary();
+ renderAlert();
+ renderIgnored();
  renderMap();
  renderTables();
  renderInspector();
@@ -428,6 +440,7 @@ function load(){
   return r.json().then(function(d){if(!r.ok||!d.ok)throw new Error(d.err||'Ошибка API');return d;});
  }).then(function(result){
   data=result;
+  trackStatus(result.nodes||[]);
   syncModel();
   render();
   var state=document.getElementById('topologyRefresh');
@@ -445,7 +458,42 @@ function load(){
 }
 function mutateLink(action,id){
  var base=action==='confirm'?C.confirmBase:C.deleteBase,url=base.replace('ID/'+action,id+'/'+action);
- return post(url,{}).then(load).then(function(){toast(action==='confirm'?'Связь подтверждена':'Ручная связь удалена');}).catch(function(e){toast(e.message,true);});
+ return post(url,{}).then(function(result){return load().then(function(){return result;});}).then(function(result){
+  toast(action==='confirm'?'Связь подтверждена':result.action==='dismissed'?'Связь скрыта. Вернуть: раздел «Скрытые связи» ниже':'Ручная связь удалена');
+ }).catch(function(e){toast(e.message,true);});
+}
+function renderIgnored(){
+ var panel=document.getElementById('ignoredPanel'),list=data.ignored||[];
+ if(!panel)return;
+ panel.hidden=!list.length;
+ document.getElementById('ignoredSummary').textContent=list.length;
+ document.getElementById('ignoredBody').innerHTML=list.map(function(i){
+  return '<tr><td><span class="link-title">'+esc(i.a_name)+' · '+esc(i.a_port)+'</span><span class="link-meta">↔ '+esc(i.b_name)+' · '+esc(i.b_port)+'</span></td>'+
+   '<td>'+esc(sourceLabel(i.source))+'</td><td class="mono">'+esc(i.ignored_at)+'<span class="link-meta">'+esc(i.ignored_by)+'</span></td>'+
+   (C.canOperator?'<td><div class="actions"><button type="button" class="btn" data-restore-id="'+esc(i.id)+'" data-restore-source="'+esc(i.source)+'">Вернуть</button></div></td>':'')+'</tr>';
+ }).join('');
+}
+function trackStatus(nodes){
+ var current={},down=[],up=[];
+ nodes.forEach(function(n){current[n.id]=isLost(n);});
+ if(prevLost){
+  nodes.forEach(function(n){
+   if(current[n.id]&&!prevLost[n.id]){freshDown[nodeKey(n.id)]=Date.now();down.push(n.name);}
+   else if(!current[n.id]&&prevLost[n.id]){delete freshDown[nodeKey(n.id)];if(n.status==='up')up.push(n.name);}
+  });
+  if(down.length)toast('Недоступен: '+down.join(', '),true);
+  else if(up.length)toast('Снова доступен: '+up.join(', '));
+ }
+ prevLost=current;
+}
+function renderAlert(){
+ var box=document.getElementById('topologyAlert'),lost=(data.nodes||[]).filter(isLost);
+ if(!box)return;
+ if(!lost.length){box.hidden=true;box.textContent='';document.title=baseTitle;return;}
+ var text='Недоступно: '+lost.map(function(n){return n.name;}).join(', ')+' ('+lost.length+')';
+ if(box.textContent!==text)box.textContent=text;      // role=alert озвучивает только изменения
+ box.hidden=false;
+ document.title='⚠ '+lost.length+' · '+baseTitle;
 }
 var discover=document.getElementById('discoverBtn');
 function watchDiscovery(announce){
@@ -493,12 +541,37 @@ document.addEventListener('click',function(event){
  var action=event.target.closest('[data-link-action]');
  if(action){
   var type=action.getAttribute('data-link-action'),id=action.getAttribute('data-link-id');
-  if(type==='delete'&&!window.confirm('Удалить ручную связь?'))return;
+  if(type==='delete'&&!window.confirm(action.getAttribute('data-link-kind')==='hide'?'Скрыть неподтверждённую связь? Опрос её не вернёт; вернуть можно в разделе «Скрытые связи».':'Удалить ручную связь?'))return;
   action.disabled=true;
   mutateLink(type,id).finally(function(){action.disabled=false;});
  }
 });
 document.getElementById('layoutBtn').addEventListener('click',function(){autoLayout(true,false);});
+var dismissAllBtn=document.getElementById('dismissAllBtn');
+if(dismissAllBtn)dismissAllBtn.addEventListener('click',function(){
+ var n=(data.counts&&data.counts.candidates)||0;
+ if(!n||!window.confirm('Скрыть все неподтверждённые связи ('+n+')? Опрос их не вернёт; вернуть можно в разделе «Скрытые связи».'))return;
+ dismissAllBtn.disabled=true;
+ post(C.dismissAll,{}).then(load).then(function(){toast('Скрыто связей: '+n);}).catch(function(e){toast(e.message,true);}).finally(function(){dismissAllBtn.disabled=false;});
+});
+var ignoredBody=document.getElementById('ignoredBody');
+if(ignoredBody)ignoredBody.addEventListener('click',function(event){
+ var button=event.target.closest('[data-restore-id]');
+ if(!button)return;
+ var source=button.getAttribute('data-restore-source');
+ button.disabled=true;
+ post(C.restoreBase.replace('ID/restore',button.getAttribute('data-restore-id')+'/restore'),{}).then(load).then(function(){
+  toast(source==='uplink'?'Связь возвращена':'Связь возвращена: MAC-кандидат появится при следующем обнаружении');
+ }).catch(function(e){toast(e.message,true);}).finally(function(){button.disabled=false;});
+});
+var blinkToggle=document.getElementById('blinkToggle');
+function applyBlink(){canvas.classList.toggle('no-blink',!blinkOn);if(blinkToggle)blinkToggle.checked=blinkOn;}
+if(blinkToggle)blinkToggle.addEventListener('change',function(){
+ blinkOn=blinkToggle.checked;
+ try{window.localStorage.setItem(blinkKey,blinkOn?'1':'0');}catch(ignore){}
+ applyBlink();
+});
+applyBlink();
 document.getElementById('zoomIn').addEventListener('click',function(){zoom=clamp(zoom+0.15,0.6,2.5);renderMap();});
 document.getElementById('zoomOut').addEventListener('click',function(){zoom=clamp(zoom-0.15,0.6,2.5);renderMap();});
 document.getElementById('zoomFit').addEventListener('click',function(){zoom=1;renderMap();});
@@ -590,6 +663,7 @@ if(form)form.addEventListener('submit',function(event){
   document.getElementById('bIf').value=0;
  }).catch(function(e){toast(e.message,true);}).finally(function(){button.disabled=false;});
 });
+trackStatus(data.nodes||[]);
 syncModel();
 render();
 if(data.discovery&&data.discovery.running)watchDiscovery(false);

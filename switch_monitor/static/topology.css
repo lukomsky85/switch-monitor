@@ -257,6 +257,24 @@
   .inspector-grid { grid-template-columns: 1fr; }
   .topology-metric span { font-size: 9.5px; }
 }
+/* Авария: упавшее устройство и его линии мигают; при «уменьшить движение» или выключенном тумблере — статичная красная рамка. */
+.topology-alert { margin: 0 0 12px; padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line)); border-radius: 10px; background: var(--bad-bg); color: var(--bad); font-weight: 600; }
+.topology-alert::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 9px; border-radius: 50%; background: var(--bad); animation: topo-dot 1.2s ease-in-out infinite; }
+.topology-blink-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.topology-blink-toggle input { width: auto; margin: 0; }
+@keyframes topo-dot { 50% { opacity: .2; } }
+@keyframes topo-box { 0%, 100% { stroke-opacity: 1; stroke-width: 3; fill: var(--card); } 50% { stroke-opacity: .35; stroke-width: 5.5; fill: var(--bad-bg); } }
+@keyframes topo-edge { 0%, 100% { stroke-opacity: 1; } 50% { stroke-opacity: .15; } }
+.topology-node.lost rect.node-box { stroke: var(--bad); stroke-width: 3; animation: topo-box 1.2s ease-in-out infinite; }
+.topology-node.lost.fresh rect.node-box { animation-duration: .5s; }
+.topology-node.lost .node-status, .topology-node.lost circle { animation: topo-dot 1.2s ease-in-out infinite; }
+.topology-node.maint rect.node-box { stroke: var(--bad); stroke-dasharray: 4 3; }
+.topology-edge.lost .edge-line { stroke: var(--bad); stroke-dasharray: 6 6; animation: topo-edge 1.2s ease-in-out infinite; }
+.topology-canvas.no-blink .topology-node.lost rect.node-box, .topology-canvas.no-blink .topology-node.lost .node-status,
+.topology-canvas.no-blink .topology-node.lost circle, .topology-canvas.no-blink .topology-edge.lost .edge-line { animation: none; }
+.topology-ignored-panel > summary { display: flex; justify-content: space-between; gap: 12px; cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   .topology-toast { transition: none; }
+  .topology-alert::before, .topology-node.lost rect.node-box, .topology-node.lost .node-status,
+  .topology-node.lost circle, .topology-edge.lost .edge-line { animation: none; }
 }

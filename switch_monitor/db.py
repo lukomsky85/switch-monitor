@@ -268,6 +268,20 @@ def init_db():
     );
     CREATE INDEX IF NOT EXISTS topology_links_pair
         ON topology_links(a_switch_id, b_switch_id, status);
+    CREATE TABLE IF NOT EXISTS topology_ignored(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        dedup_key TEXT NOT NULL UNIQUE,
+        a_switch_id INTEGER NOT NULL,
+        a_if_index INTEGER NOT NULL DEFAULT 0,
+        a_port TEXT NOT NULL DEFAULT '',
+        b_switch_id INTEGER NOT NULL,
+        b_if_index INTEGER NOT NULL DEFAULT 0,
+        b_port TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL,
+        evidence TEXT NOT NULL DEFAULT '',
+        ignored_by TEXT NOT NULL DEFAULT '',
+        ignored_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS switch_uplinks(
         switch_id INTEGER NOT NULL,
         if_index INTEGER NOT NULL,

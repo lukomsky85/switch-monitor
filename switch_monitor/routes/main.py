@@ -291,6 +291,7 @@ def delete(sid):
     q("DELETE FROM port_hourly WHERE switch_id=?", (sid,))
     q("DELETE FROM port_link_history WHERE switch_id=?", (sid,))
     q("DELETE FROM topology_links WHERE a_switch_id=? OR b_switch_id=?", (sid, sid))
+    q("DELETE FROM topology_ignored WHERE a_switch_id=? OR b_switch_id=?", (sid, sid))
     q("DELETE FROM topology_neighbors WHERE switch_id=?", (sid,))
     q("UPDATE topology_neighbors SET remote_switch_id=NULL WHERE remote_switch_id=?", (sid,))
     q("DELETE FROM topology_positions WHERE switch_id=?", (sid,))

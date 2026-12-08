@@ -18,6 +18,7 @@ from .config import MAX_IF_INDEX, TOPOLOGY_REFRESH, TS_FMT
 from .network import FDB_CACHE, SW_MACS, parse_port_list, switch_macs
 from .snmp import SnmpError, snmp_walk_cols_for
 from .state import task_heartbeat
+from .topology import is_parent_down
 
 LLDP_REMOTE = "1.0.8802.1.1.2.1.4.1.1"
 CDP_CACHE = "1.3.6.1.4.1.9.9.23.1.2.1.1"
@@ -229,6 +230,8 @@ def _upsert_link(connection, item, ts):
         item["b_switch_id"], item.get("b_if_index", 0), item.get("b_port", ""))
     source = item["source"]
     key = _dedup_key(source, a_sid, a_if, a_port, b_sid, b_if, b_port)
+    if connection.execute("SELECT 1 FROM topology_ignored WHERE dedup_key=?", (key,)).fetchone():
+        return                                   # оператор скрыл эту связь: повторный опрос её не возвращает
     status = item.get("status", "candidate")
     confirmed_by = _clean(item.get("confirmed_by"), 64) if status == "confirmed" else ""
     confirmed_at = ts if status == "confirmed" else None
@@ -346,6 +349,8 @@ def sync_uplink_links():
                 item["a_switch_id"], item["a_if_index"], item["a_port"],
                 item["b_switch_id"], item["b_if_index"], item["b_port"])
             key = _dedup_key("uplink", a_sid, a_if, a_port, b_sid, b_if, b_port)
+            if connection.execute("SELECT 1 FROM topology_ignored WHERE dedup_key=?", (key,)).fetchone():
+                continue                          # скрыта оператором; stale-очистка ниже её не воссоздаёт
             keys.add(key)
             confirmed = item["status"] == "confirmed"
             row = connection.execute("SELECT id, confirmed_by FROM topology_links WHERE dedup_key=?", (key,)).fetchone()
@@ -603,6 +608,87 @@ def confirm_link(link_id, actor):
                 (int(link_id),), one=True) is not None
 
 
+def _hide_link(connection, row, actor, ts):
+    connection.execute("""
+        INSERT OR IGNORE INTO topology_ignored(dedup_key,a_switch_id,a_if_index,a_port,b_switch_id,b_if_index,
+            b_port,source,evidence,ignored_by,ignored_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+    """, (row["dedup_key"], row["a_switch_id"], row["a_if_index"], row["a_port"], row["b_switch_id"],
+          row["b_if_index"], row["b_port"], row["source"], row["evidence"], _clean(actor, 64), ts))
+    connection.execute("DELETE FROM topology_links WHERE id=?", (row["id"],))
+
+
+def dismiss_link(link_id, actor):
+    """Скрывает неподтверждённую связь (кандидата). None — нет такой связи, False — она уже подтверждена."""
+    connection = sqlite3.connect(db.DB_PATH, timeout=10)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM topology_links WHERE id=?", (int(link_id),)).fetchone()
+        if row is None:
+            connection.rollback()
+            return None
+        if row["status"] != "candidate":
+            connection.rollback()
+            return False
+        _hide_link(connection, row, actor, db.now())
+        connection.commit()
+        return True
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def dismiss_all_candidates(actor):
+    """Скрывает все неподтверждённые связи сразу; возвращает их число."""
+    connection = sqlite3.connect(db.DB_PATH, timeout=10)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        rows = connection.execute("SELECT * FROM topology_links WHERE status='candidate'").fetchall()
+        ts = db.now()
+        for row in rows:
+            _hide_link(connection, row, actor, ts)
+        connection.commit()
+        return len(rows)
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def restore_ignored(ignored_id):
+    """Возвращает скрытую связь. Связи из аплинков появляются сразу, MAC-кандидаты — при следующем обнаружении."""
+    row = db.q("SELECT id, source FROM topology_ignored WHERE id=?", (int(ignored_id),), one=True)
+    if not row:
+        return None
+    db.q("DELETE FROM topology_ignored WHERE id=?", (int(ignored_id),))
+    if row["source"] == "uplink":
+        sync_uplink_links()
+    return True
+
+
+def remove_link(link_id, actor):
+    """Единая точка «удалить» на карте: ручную связь удаляем, кандидата скрываем.
+
+    Возвращает None (не найдена), "deleted", "dismissed", "uplink" (подтверждённая связь из аплинка)
+    или False (подтверждённая автоматическая связь: LLDP/CDP, подтверждённый MAC)."""
+    item = db.q("SELECT id,source,status FROM topology_links WHERE id=?", (int(link_id),), one=True)
+    if not item:
+        return None
+    if item["source"] == "manual":
+        db.q("DELETE FROM topology_links WHERE id=?", (int(link_id),))
+        return "deleted"
+    if item["status"] == "candidate":
+        done = dismiss_link(link_id, actor)
+        return "dismissed" if done else None
+    if item["source"] == "uplink":
+        return "uplink"
+    return False
+
+
 def delete_manual_link(link_id):
     item = db.q("SELECT id,source FROM topology_links WHERE id=?", (int(link_id),), one=True)
     if not item:
@@ -697,6 +783,7 @@ def topology_snapshot():
     incidents = {r["switch_id"]: r["n"] for r in db.q(
         "SELECT switch_id,COUNT(*) n FROM port_incidents WHERE status<>'resolved' GROUP BY switch_id")}
     loops = _loop_switches()
+    suppress = db.get_settings().get("parent_suppress") == "1"
     nodes = []
     for sw in switches:
         nodes.append({
@@ -704,6 +791,8 @@ def topology_snapshot():
             "enabled": bool(sw["enabled"]), "status": sw["status"],
             "last_check": sw["last_check"], "latency_ms": sw["last_latency_ms"],
             "maintenance": bool(sw["maintenance_until"] and sw["maintenance_until"] > db.now()),
+            # Упал из-за вышестоящего: как и тревоги, карта не выделяет его отдельно от первопричины.
+            "parent_down": bool(suppress and sw["status"] == "down" and is_parent_down(sw["id"])),
             "incidents": incidents.get(sw["id"], 0), "loop": sw["id"] in loops,
             "x": positions.get(sw["id"], (None, None))[0],
             "y": positions.get(sw["id"], (None, None))[1],
@@ -733,6 +822,15 @@ def topology_snapshot():
             item[f"{prefix}_state"] = state.get("state", "unknown")
             item[f"{prefix}_traffic"] = loads.get((sid, ifx))
         links.append(item)
+    names = {s["id"]: s["name"] for s in switches}
+    ignored = []
+    for row in db.q("SELECT * FROM topology_ignored ORDER BY ignored_at DESC, id DESC LIMIT 200"):
+        item = dict(row)
+        item["a_name"] = names.get(item["a_switch_id"], f"#{item['a_switch_id']}")
+        item["b_name"] = names.get(item["b_switch_id"], f"#{item['b_switch_id']}")
+        item["a_port"] = item["a_port"] or (f"#{item['a_if_index']}" if item["a_if_index"] else "Не указан")
+        item["b_port"] = item["b_port"] or (f"#{item['b_if_index']}" if item["b_if_index"] else "Не указан")
+        ignored.append(item)
     neighbors = [dict(r) for r in db.q("""
         SELECT n.*,s.name observer_name,s.ip observer_ip,t.name remote_switch_name
         FROM topology_neighbors n
@@ -745,8 +843,9 @@ def topology_snapshot():
         "links": len(links), "confirmed": sum(x["status"] == "confirmed" for x in links),
         "candidates": sum(x["status"] == "candidate" for x in links),
         "unknown": sum(n["remote_switch_id"] is None for n in neighbors), "loops": len(loops),
+        "ignored": len(ignored),
     }
-    return {"nodes": nodes, "links": links, "neighbors": neighbors,
+    return {"nodes": nodes, "links": links, "ignored": ignored, "neighbors": neighbors,
             "counts": counts, "discovery": discovery_status(), "generated": db.now()}
 
 

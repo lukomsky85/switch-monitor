@@ -47,6 +47,8 @@ ACTIONS = {
     "api_topology_link_add": "topology.link.save",
     "api_topology_link_confirm": "topology.link.confirm",
     "api_topology_link_delete": "topology.link.delete",
+    "api_topology_dismiss_candidates": "topology.link.dismiss_all",
+    "api_topology_ignored_restore": "topology.link.restore",
     "api_topology_positions": "topology.positions.save",
 }
 READ_ACTIONS = {

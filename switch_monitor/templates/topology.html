@@ -9,10 +9,13 @@
   </div>
   <div class="topology-actions">
     <button id="layoutBtn" type="button">{{ icon('topology') }}Автораскладка</button>
+    {% if can_operator %}<button id="dismissAllBtn" type="button" hidden>Скрыть все кандидаты</button>{% endif %}
     {% if can_operator %}<button id="discoverBtn" class="primary" type="button">{{ icon('refresh') }}Обнаружить связи</button>{% endif %}
     <small id="topologyRefresh" class="topology-refresh">Обновление каждые 15 с</small>
   </div>
 </div>
+
+<div id="topologyAlert" class="topology-alert" role="alert" hidden></div>
 
 <div class="topology-metrics" aria-label="Сводка топологии">
   <div class="topology-metric"><span>Устройства</span><strong id="metricDevices">—</strong></div>
@@ -51,6 +54,7 @@
         <button class="topology-filter" data-filter="candidates" type="button">Кандидаты</button>
       </div>
       <div class="topology-map-tools">
+        <label class="topology-blink-toggle" title="Мигание выключается и само, если в системе включено «уменьшить движение»"><input type="checkbox" id="blinkToggle" checked> Мигать при аварии</label>
         <button id="zoomOut" type="button" aria-label="Уменьшить карту">−</button>
         <button id="zoomIn" type="button" aria-label="Увеличить карту">+</button>
         <button id="zoomFit" type="button" aria-label="Восстановить масштаб 100 процентов">100%</button>
@@ -117,6 +121,12 @@
   </section>
 </div>
 
+<details class="card topology-ignored-panel" id="ignoredPanel" hidden>
+  <summary><span>Скрытые связи</span><strong id="ignoredSummary">0</strong></summary>
+  <p class="muted">Неподтверждённые связи, которые вы скрыли. Опрос их не возвращает; «Вернуть» снимает скрытие (связи из аплинков появляются сразу, MAC-кандидаты — при следующем обнаружении).</p>
+  <div class="scroll"><table><thead><tr><th>Связь</th><th>Источник</th><th>Скрыта</th>{% if can_operator %}<th></th>{% endif %}</tr></thead><tbody id="ignoredBody"></tbody></table></div>
+</details>
+
 <noscript><div class="flash">Для интерактивной карты нужен JavaScript. Данные и действия доступны через аутентифицированный /api/topology.</div></noscript>
 <script>
 window.TOPOLOGY_CONFIG={
@@ -127,6 +137,8 @@ window.TOPOLOGY_CONFIG={
   positions:{{ url_for('api_topology_positions')|tojson }},
   confirmBase:{{ url_for('api_topology_link_confirm',link_id=0)|tojson|replace('0/confirm','ID/confirm') }},
   deleteBase:{{ url_for('api_topology_link_delete',link_id=0)|tojson|replace('0/delete','ID/delete') }},
+  dismissAll:{{ url_for('api_topology_dismiss_candidates')|tojson }},
+  restoreBase:{{ url_for('api_topology_ignored_restore',ignored_id=0)|tojson|replace('0/restore','ID/restore') }},
   portsBase:{{ url_for('ports',sid=0)|tojson|replace('/0','/ID') }},
   canOperator:{{ 'true' if can_operator else 'false' }}
 };
