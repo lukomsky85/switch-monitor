@@ -191,6 +191,11 @@ def init_db():
         PRIMARY KEY(switch_id, if_index, ts)
     );
     CREATE INDEX IF NOT EXISTS port_counters_sw ON port_counters(switch_id, if_index, ts);
+    CREATE TABLE IF NOT EXISTS port_diag(
+        switch_id INTEGER NOT NULL, if_index INTEGER NOT NULL, ts TEXT NOT NULL,
+        in_mcast INTEGER, in_bcast INTEGER, in_unknown INTEGER,
+        PRIMARY KEY(switch_id, if_index, ts)
+    );
     CREATE TABLE IF NOT EXISTS port_hourly(
         switch_id INTEGER NOT NULL, if_index INTEGER NOT NULL, hour TEXT NOT NULL,
         samples INTEGER NOT NULL DEFAULT 0,

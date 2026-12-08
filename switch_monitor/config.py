@@ -110,6 +110,8 @@ DEFAULTS = {
     "port_counters": "1",        # собирать счётчики трафика и ошибок по SNMP
     "port_err_threshold": "10",  # новых физических ошибок за цикл = тревога
     "port_discard_threshold": "10",  # discards за цикл; 0 = прежний общий порог errors+discards
+    "port_deep_diag": "1",            # при проблеме порта точечно читать доп. счётчики (broadcast/multicast, unknown protos)
+    "port_discard_quiet_background": "0",  # не уведомлять о фоновых discards (доля < 0,05%, < 5 кадров/с, загрузка < 20%)
     "port_alert_cycles": "2",    # подтверждать рост несколькими циклами, сообщать один раз на серию
     "port_speed_alert": "90",    # % от ifSpeed: загрузка выше этого порога = предупреждение
     # ── Новые возможности (v3) ──

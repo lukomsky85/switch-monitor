@@ -61,6 +61,10 @@
 <label>Физические ошибки за цикл, от</label><input type="number" name="port_err_threshold" value="{{ s.port_err_threshold }}" min="1">
 <label>Отброшенные кадры за цикл, от</label><input type="number" name="port_discard_threshold" value="{{ s.port_discard_threshold }}" min="0">
 <small>Значение 0 включает прежний общий порог errors + discards, заданный полем выше.</small>
+<label class="chk"><input type="checkbox" name="port_deep_diag" {% if s.port_deep_diag == '1' %}checked{% endif %}> Уточнять причину потерь</label>
+<small>Когда на порту растут ошибки или discards, свич дополнительно опрашивается по этому порту: доля broadcast/multicast и неизвестных протоколов. Это один небольшой запрос на проблемный порт (не более 4 за цикл); в уведомлении появляются доводы вместо общего списка причин.</small>
+<label class="chk"><input type="checkbox" name="port_discard_quiet_background" {% if s.port_discard_quiet_background == '1' %}checked{% endif %}> Не уведомлять о фоновых discards</label>
+<small>Фоновыми считаются только входящие потери: доля меньше 0,05%, меньше 5 кадров/с, загрузка порта ниже 20%, ошибок нет. Такие серии не открывают инцидент и не отправляют уведомление.</small>
 </div><div>
 <label>Проблемных циклов подряд до уведомления</label><input type="number" name="port_alert_cycles" value="{{ s.port_alert_cycles }}" min="1" max="20">
 <small>Уведомление отправляется один раз на серию превышений. Нормальный цикл сбрасывает серию; значение 1 сохраняет немедленную реакцию.</small>

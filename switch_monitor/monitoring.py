@@ -17,9 +17,10 @@ from .cluster import cluster_am_i_primary
 from .config import CLUSTER_ENABLED, DB_MAINTENANCE_INTERVAL, DB_PATH, EVENTS_KEEP_DAYS, FLAP_N, HIST_KEEP_DAYS, IS_WIN, MAX_WATCH_PORTS, MONITOR_STALE_AFTER, TS_FMT
 from .db import get_settings, now, q
 from .incidents import sync_port_incident
-from .network import _fmt_ticks, _is_ubnt_device, _parse_ubnt_model, _port_descr, last_clients_text, read_ubnt_wireless
+from .network import _fmt_ticks, _is_ubnt_device, _parse_ubnt_model, _port_descr, last_clients_text, manual_uplinks, read_ubnt_wireless
+from .port_diagnosis import build_alert, is_background, steadiness
 from .notifications import emit, flush_outbox, flush_pending, notify
-from .snmp import OID_ALIAS, OID_IFDESCR, OID_IFHCINOCT, OID_IFHCOUTOCT, OID_IFHIGHSPEED, OID_IFINDISC, OID_IFINERR, OID_IFINNUCAST, OID_IFINOCT, OID_IFINUCAST, OID_IFOUTDISC, OID_IFOUTERR, OID_IFOUTNUCAST, OID_IFOUTOCT, OID_IFOUTUCAST, OID_IFSPEED, OID_IFSTATUS, OID_SYSNAME, OID_UPTIME, SnmpError, UBNT_OID_SYSDESCR, snmp_request_for, traffic_rates
+from .snmp import OID_ALIAS, OID_IFDESCR, OID_IFHCINOCT, OID_IFHCOUTOCT, OID_IFHIGHSPEED, OID_IFINDISC, OID_IFINERR, OID_IFINNUCAST, OID_IFINOCT, OID_IFINUCAST, OID_IFINBCAST, OID_IFINMCAST, OID_IFHCINBCAST, OID_IFHCINMCAST, OID_IFINUNKNOWN, OID_IFOUTDISC, OID_IFOUTERR, OID_IFOUTNUCAST, OID_IFOUTOCT, OID_IFOUTUCAST, OID_IFSPEED, OID_IFSTATUS, OID_SYSNAME, OID_UPTIME, SnmpError, UBNT_OID_SYSDESCR, snmp_request_for, traffic_rates
 from .state import MONITOR_WAKE, task_heartbeat
 from .topology import is_in_maintenance, is_parent_down, record_uptime, switch_depth
 
@@ -271,57 +272,130 @@ def _fmt_number(value, digits=1):
     return f"{value:.{digits}f}".replace(".", ",")
 
 
+DEEP_DIAG_PORTS = 4          # сколько проблемных портов за цикл уточняем точечным SNMP-запросом
+DEEP_DIAG_MAX_AGE = 900      # дельта дополнительных счётчиков годна, если выборки не старше 15 минут
+
+
+def fetch_port_diag(sw, ports, timeout=1.0):
+    """Точечно читает доп. счётчики (broadcast/multicast, unknown protos) для проблемных портов.
+
+    Любой сбой даёт пустой результат: диагностика не должна мешать опросу и тревогам."""
+    if not ports or sw["check_type"] != "snmp":
+        return {}
+    ver = 1 if sw["snmp_version"] is None else int(sw["snmp_version"])
+    use_hc = ver in (1, 3)                          # как и в check_snmp: v2c/v3 → 64-битные счётчики
+    oids = []
+    for n in ports:
+        oids += [f"{OID_IFINMCAST}.{n}", f"{OID_IFINBCAST}.{n}", f"{OID_IFINUNKNOWN}.{n}"]
+        if use_hc:
+            oids += [f"{OID_IFHCINMCAST}.{n}", f"{OID_IFHCINBCAST}.{n}"]
+    try:
+        vals = dict(snmp_request_for(sw, oids, timeout=timeout, retries=0))
+    except Exception:  # noqa: BLE001 — SnmpError, таймаут, сбой разбора
+        return {}
+
+    def pick(hc, plain, n):
+        value = vals.get(f"{hc}.{n}") if use_hc else None
+        if not isinstance(value, int):
+            value = vals.get(f"{plain}.{n}")
+        return value if isinstance(value, int) else None
+
+    result = {}
+    for n in ports:
+        unknown = vals.get(f"{OID_IFINUNKNOWN}.{n}")
+        sample = {"in_mcast": pick(OID_IFHCINMCAST, OID_IFINMCAST, n),
+                  "in_bcast": pick(OID_IFHCINBCAST, OID_IFINBCAST, n),
+                  "in_unknown": unknown if isinstance(unknown, int) else None}
+        if any(v is not None for v in sample.values()):
+            result[n] = sample
+    return result
+
+
+def _diag_delta(previous, current, ts):
+    """Прирост доп. счётчиков между двумя выборками; None — сравнивать нечего или счётчик сброшен."""
+    if previous is None:
+        return None
+    try:
+        dt = (datetime.strptime(ts, TS_FMT) - datetime.strptime(previous["ts"], TS_FMT)).total_seconds()
+    except (ValueError, TypeError):
+        return None
+    if dt <= 0 or dt > DEEP_DIAG_MAX_AGE:
+        return None
+    delta = {"dt": dt}
+    for key, name in (("in_mcast", "d_mcast"), ("in_bcast", "d_bcast"), ("in_unknown", "d_unknown")):
+        now_v, prev_v = current.get(key), previous[key]
+        delta[name] = now_v - prev_v if now_v is not None and prev_v is not None and now_v >= prev_v else None
+    return delta if any(delta[k] is not None for k in ("d_mcast", "d_bcast", "d_unknown")) else None
+
+
+def _port_context(sw, ifx, cur, job, deep, affected, up_ports):
+    """Собирает контекст для диагностики: история порта, устройства за ним, соседний свич, скорость.
+
+    Любой сбой запроса не должен лишать оператора уведомления — тогда диагностика работает по тому, что есть."""
+    sid = sw["id"]
+    ctx = {key: job[key] for key in ("dt", "d_in_err", "d_out_err", "d_in_disc", "d_out_disc", "d_in_packets",
+                                     "d_out_packets", "in_load", "out_load", "speed")}
+    ctx.update(affected_ports=affected, up_ports=up_ports, deep=deep)
+    try:
+        row = q("SELECT label FROM port_labels WHERE switch_id=? AND if_index=?", (sid, ifx), one=True)
+        if row and row["label"]:
+            ctx["port_label"] = row["label"]
+        top = q("SELECT MAX(speed_bps) m FROM port_hourly WHERE switch_id=? AND if_index=? AND speed_bps>0",
+                (sid, ifx), one=True)
+        ctx["max_speed"] = int(top["m"] or 0) if top else 0
+        week_ago = (datetime.now() - timedelta(days=7)).strftime(TS_FMT)
+        kinds = ("port_errors", "port_combined") if job["d_in_err"] + job["d_out_err"] else ("port_discards", "port_combined")
+        ctx["recurrence"] = q(
+            "SELECT COUNT(*) n FROM port_incidents WHERE switch_id=? AND if_index=? AND opened_at>=? "
+            "AND kind IN (?,?)", (sid, ifx, week_ago) + kinds, one=True)["n"]
+        # Ровный поток или всплески: скорость потерь по последним интервалам (текущий замер ещё не записан).
+        history = q("SELECT ts, in_discards, out_discards FROM port_counters WHERE switch_id=? AND if_index=? "
+                    "ORDER BY ts DESC LIMIT 6", (sid, ifx))
+        points = [(now(), (cur["in_disc"] or 0) + (cur["out_disc"] or 0))] + [
+            (r["ts"], (r["in_discards"] or 0) + (r["out_discards"] or 0)) for r in history]
+        rates = []
+        for (new_ts, new_v), (old_ts, old_v) in zip(points, points[1:]):
+            span = (datetime.strptime(new_ts, TS_FMT) - datetime.strptime(old_ts, TS_FMT)).total_seconds()
+            if span > 0:
+                rates.append(max(0, new_v - old_v) / span)
+        ctx["steady"], ctx["burst"] = steadiness(rates)
+        day_ago = (datetime.now() - timedelta(days=1)).strftime(TS_FMT)
+        macs = q("SELECT p.mac, c.ip, c.name, c.comment FROM port_clients p LEFT JOIN clients c ON c.mac=p.mac "
+                 "WHERE p.switch_id=? AND p.if_index=? AND p.last_seen>=? ORDER BY p.last_seen DESC LIMIT 3",
+                 (sid, ifx, day_ago))
+        ctx["clients"] = [" ".join(x for x in (r["comment"] or r["name"] or "", r["ip"] or "", f"[{r['mac']}]") if x)
+                          for r in macs]
+        ctx["clients_total"] = q("SELECT COUNT(*) n FROM port_clients WHERE switch_id=? AND if_index=? AND last_seen>=?",
+                                 (sid, ifx, day_ago), one=True)["n"]
+        link = q("SELECT l.a_switch_id, sa.name an, sb.name bn FROM topology_links l "
+                 "JOIN switches sa ON sa.id=l.a_switch_id JOIN switches sb ON sb.id=l.b_switch_id "
+                 "WHERE (l.a_switch_id=? AND l.a_if_index=?) OR (l.b_switch_id=? AND l.b_if_index=?) "
+                 "ORDER BY l.confidence DESC LIMIT 1", (sid, ifx, sid, ifx), one=True)
+        if link:
+            ctx["neighbor"] = link["bn"] if link["a_switch_id"] == sid else link["an"]
+        ctx["is_uplink"] = ifx in manual_uplinks(sid)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[port-diagnosis] контекст порта {ifx}: {exc}", flush=True)
+    return ctx
+
+
 def _port_counter_alert(descr, ifx, label, dt, d_in_err, d_out_err, d_in_disc, d_out_disc,
                         d_in_packets=None, d_out_packets=None, load_pct=None, confirm_cycles=1,
-                        report_errors=True, report_discards=True):
-    """Различает физические ошибки и discards, добавляет скорость, процент и подтверждение."""
+                        report_errors=True, report_discards=True, ctx=None):
+    """Различает физические ошибки и discards и объясняет вероятную причину (см. port_diagnosis)."""
     if not report_errors:
         d_in_err = d_out_err = 0
     if not report_discards:
         d_in_disc = d_out_disc = 0
-    errors = d_in_err + d_out_err
-    discards = d_in_disc + d_out_disc
-    elapsed = int(dt)
-    context = []
-    if load_pct is not None and load_pct >= 0.5:
-        context.append(f"Загрузка порта до {load_pct:.0f}%.")
-    if confirm_cycles > 1:
-        context.append(f"Число проблемных циклов подряд: {confirm_cycles}.")
-    suffix = (" " + " ".join(context)) if context else ""
-    if errors and not discards:
-        return (f"⚠️ Ошибки приёма/передачи на порту {descr} (#{ifx}) свича {label}: "
-                f"+{errors} за {elapsed} с (in=+{d_in_err}, out=+{d_out_err}; "
-                f"{_fmt_number(errors / dt)} ошибок/с).{suffix} "
-                f"Проверьте кабель, разъёмы, согласование скорости/duplex и физический порт.")
-    if discards and not errors:
-        if d_in_disc and not d_out_disc:
-            direction = "входящие"
-            counters = f"in=+{d_in_disc}"
-        elif d_out_disc and not d_in_disc:
-            direction = "исходящие"
-            counters = f"out=+{d_out_disc}"
-        else:
-            direction = "входящие и исходящие"
-            counters = f"in=+{d_in_disc}, out=+{d_out_disc}"
-        rates = [f"{_fmt_number(discards / dt)} кадров/с"]
-        in_pct = _discard_pct(d_in_disc, d_in_packets)
-        out_pct = _discard_pct(d_out_disc, d_out_packets)
-        if in_pct is not None:
-            rates.append(f"in {_fmt_number(in_pct, 2)}%")
-        if out_pct is not None:
-            rates.append(f"out {_fmt_number(out_pct, 2)}%")
-        return (f"⚠️ Коммутатор отбрасывает {direction} кадры на порту {descr} (#{ifx}) "
-                f"свича {label}: +{discards} за {elapsed} с "
-                f"({counters}; {', '.join(rates)}).{suffix} "
-                f"Отдельная тревога по ошибкам приёма/передачи не подтверждена. "
-                f"Возможные причины: перегрузка, заполнение буферов, Storm Control, "
-                f"QoS/rate limit или фильтрация трафика.")
-    rates = f"{_fmt_number(errors / dt)} ошибок/с, {_fmt_number(discards / dt)} отброшено/с"
-    return (f"⚠️ Ошибки и отброшенные кадры на порту {descr} (#{ifx}) свича {label}: "
-            f"ошибки +{errors}, отброшено +{discards} за {elapsed} с "
-            f"(in_err=+{d_in_err}, out_err=+{d_out_err}, "
-            f"in_disc=+{d_in_disc}, out_disc=+{d_out_disc}; {rates}).{suffix} "
-            f"Проверьте кабель и физический порт, а также перегрузку, Storm Control и QoS.")
+    c = dict(ctx or {})
+    c.update(dt=dt, d_in_err=d_in_err, d_out_err=d_out_err, d_in_disc=d_in_disc, d_out_disc=d_out_disc,
+             d_in_packets=d_in_packets, d_out_packets=d_out_packets)
+    if load_pct is not None:
+        c.setdefault("in_load", load_pct)
+        c.setdefault("out_load", load_pct)
+    errors, discards = d_in_err + d_out_err, d_in_disc + d_out_disc
+    kind = "errors" if errors and not discards else "discards" if discards and not errors else "mixed"
+    return build_alert(kind, descr, ifx, label, c, confirm_cycles)
 
 
 def apply_port_counters(sw, counters, threshold):
@@ -331,6 +405,8 @@ def apply_port_counters(sw, counters, threshold):
     disc_thr = max(0, int(s.get("port_discard_threshold", "10") or 0))
     alert_cycles = max(1, min(20, int(s.get("port_alert_cycles", "2") or 2)))
     speed_alert_pct = max(50, min(99, int(s.get("port_speed_alert", "90") or 90)))
+    quiet_background = s.get("port_discard_quiet_background") == "1"
+    deep_enabled = s.get("port_deep_diag", "1") == "1"
     label = f"{sw['name']} ({sw['ip']})"
     ts = now()
     sid = sw["id"]
@@ -353,6 +429,7 @@ def apply_port_counters(sw, counters, threshold):
     state_rows = []
     samples = []
     deferred = []
+    bad_ports, alert_jobs, discard_ports = {}, {}, set()
     for ifx, cur in counters.items():
         ifx = int(ifx)
         prev = last.get(ifx)
@@ -378,6 +455,18 @@ def apply_port_counters(sw, counters, threshold):
         d_out_packets = _optional_counter_delta(cur.get("out_packets"), prev["out_packets"])
         errors = d_in_err + d_out_err
         discards = d_in_disc + d_out_disc
+        speed = cur["speed"] or prev["speed_bps"] or 0
+        rates = traffic_rates(
+            cur["in_oct"], prev["in_octets"], cur["out_oct"], prev["out_octets"], dt,
+            speed, cur.get("in_oct_bits", 32), cur.get("out_oct_bits", 32),
+            prev["in_octets_bits"], prev["out_octets_bits"])
+        # Недостоверный интервал сохраняется с нулевым трафиком, но без потери
+        # ошибок/discards; следующий замер начнётся с только что записанного baseline.
+        in_bps, out_bps = rates if rates is not None else (0.0, 0.0)
+        have_load = rates is not None and speed > 0
+        in_load = in_bps * 100 / speed if have_load else None
+        out_load = out_bps * 100 / speed if have_load else None
+        load_pct = max(in_bps, out_bps) * 100 / speed if have_load else None
         state = states.get(ifx)
         error_streak = int(state["error_streak"]) if state else 0
         discard_streak = int(state["discard_streak"]) if state else 0
@@ -390,6 +479,10 @@ def apply_port_counters(sw, counters, threshold):
         if disc_thr > 0:
             error_bad = errors >= err_thr
             discard_bad = discards >= disc_thr
+            if discard_bad and quiet_background and is_background({
+                    "dt": dt, "d_in_err": d_in_err, "d_out_err": d_out_err, "d_in_disc": d_in_disc,
+                    "d_out_disc": d_out_disc, "d_in_packets": d_in_packets, "in_load": in_load}):
+                discard_bad = False               # фоновые потери: ни серии, ни инцидента, ни уведомления
             error_streak = error_streak + 1 if error_bad else 0
             discard_streak = discard_streak + 1 if discard_bad else 0
             if not error_bad:
@@ -412,34 +505,31 @@ def apply_port_counters(sw, counters, threshold):
                 report_errors = report_discards = True
                 combined_notified, confirmed = 1, combined_streak
             error_streak = discard_streak = error_notified = discard_notified = 0
+        port_bad = (error_bad or discard_bad) if disc_thr > 0 else combined_bad
+        if port_bad:
+            bad_ports[ifx] = errors + discards
+        if (discard_bad if disc_thr > 0 else combined_bad and discards > 0):
+            discard_ports.add(ifx)
         state_rows.append((
             sid, ifx, error_streak, discard_streak, combined_streak,
             error_notified, discard_notified, combined_notified, ts))
-        speed = cur["speed"] or prev["speed_bps"] or 0
-        rates = traffic_rates(
-            cur["in_oct"], prev["in_octets"], cur["out_oct"], prev["out_octets"], dt,
-            speed, cur.get("in_oct_bits", 32), cur.get("out_oct_bits", 32),
-            prev["in_octets_bits"], prev["out_octets_bits"])
-        # Недостоверный интервал сохраняется с нулевым трафиком, но без потери
-        # ошибок/discards; следующий замер начнётся с только что записанного baseline.
-        in_bps, out_bps = rates if rates is not None else (0.0, 0.0)
         samples.append({"switch_id": sid, "if_index": ifx, "ts": ts,
                         "in_bps": in_bps, "out_bps": out_bps,
                         "errors": errors, "discards": discards, "speed_bps": speed})
-        load_pct = max(in_bps, out_bps) * 100 / speed if rates is not None and speed > 0 else None
-        alert_text = None
         if report_errors or report_discards:
-            alert_text = _port_counter_alert(
-                cur["descr"], ifx, label, dt, d_in_err, d_out_err, d_in_disc, d_out_disc,
-                d_in_packets=d_in_packets, d_out_packets=d_out_packets, load_pct=load_pct,
-                confirm_cycles=confirmed, report_errors=report_errors, report_discards=report_discards)
+            # Текст собирается после точечного опроса проблемных портов: ему нужны доп. счётчики.
+            alert_jobs[ifx] = {
+                "dt": dt, "d_in_err": d_in_err, "d_out_err": d_out_err, "d_in_disc": d_in_disc,
+                "d_out_disc": d_out_disc, "d_in_packets": d_in_packets, "d_out_packets": d_out_packets,
+                "in_load": in_load, "out_load": out_load, "speed": speed, "load_pct": load_pct,
+                "confirmed": confirmed, "report_errors": report_errors, "report_discards": report_discards}
         if disc_thr > 0:
             incident_specs = (
                 ("port_errors", error_bad, error_streak, report_errors),
                 ("port_discards", discard_bad, discard_streak, report_discards),
             )
         else:
-            incident_specs = (("port_combined", combined_bad, combined_streak, bool(alert_text)),)
+            incident_specs = (("port_combined", combined_bad, combined_streak, bool(report_errors or report_discards)),)
         incident_jobs = []
         for incident_kind, incident_bad, incident_streak, include_details in incident_specs:
             # Нормальный или ещё не подтверждённый порт без открытого инцидента
@@ -448,8 +538,33 @@ def apply_port_counters(sw, counters, threshold):
             if not confirmed_bad and (ifx, incident_kind) not in open_incidents:
                 continue
             incident_jobs.append((incident_kind, incident_bad, incident_streak, include_details))
-        deferred.append((ifx, cur, errors, discards, load_pct, alert_text,
-                         in_bps, out_bps, speed, incident_jobs))
+        deferred.append([ifx, cur, errors, discards, load_pct, None,
+                         in_bps, out_bps, speed, incident_jobs])
+
+    # Точечный опрос проблемных портов (только они, не более DEEP_DIAG_PORTS) и сборка текстов тревог.
+    deep_delta, diag_rows = {}, []
+    if deep_enabled and bad_ports:
+        suspects = [i for i, _ in sorted(bad_ports.items(), key=lambda kv: -kv[1])[:DEEP_DIAG_PORTS]]
+        try:
+            fresh = fetch_port_diag(sw, suspects) or {}
+        except Exception as exc:  # noqa: BLE001
+            print(f"[port-diagnosis] доп. счётчики недоступны: {exc}", flush=True)
+            fresh = {}
+        for ifx, sample in fresh.items():
+            previous = q("SELECT in_mcast, in_bcast, in_unknown, ts FROM port_diag "
+                         "WHERE switch_id=? AND if_index=? ORDER BY ts DESC LIMIT 1", (sid, ifx), one=True)
+            deep_delta[ifx] = _diag_delta(previous, sample, ts)
+            diag_rows.append((sid, ifx, ts, sample.get("in_mcast"), sample.get("in_bcast"), sample.get("in_unknown")))
+    for entry in deferred:
+        job = alert_jobs.get(entry[0])
+        if job:
+            ctx = _port_context(sw, entry[0], entry[1], job, deep_delta.get(entry[0]),
+                                len(discard_ports), len(counters))
+            entry[5] = _port_counter_alert(
+                entry[1]["descr"], entry[0], label, job["dt"], job["d_in_err"], job["d_out_err"],
+                job["d_in_disc"], job["d_out_disc"], d_in_packets=job["d_in_packets"],
+                d_out_packets=job["d_out_packets"], load_pct=job["load_pct"], confirm_cycles=job["confirmed"],
+                report_errors=job["report_errors"], report_discards=job["report_discards"], ctx=ctx)
 
     # Один цикл устройства фиксируется атомарно: при сбое не остаётся части
     # счётчиков, состояния streak или часовой агрегации без остальных данных.
@@ -472,6 +587,13 @@ def apply_port_counters(sw, counters, threshold):
             "discard_notified=excluded.discard_notified, combined_notified=excluded.combined_notified, "
             "updated=excluded.updated", state_rows)
         record_port_samples(samples, c)
+        if diag_rows:
+            c.executemany("INSERT OR REPLACE INTO port_diag(switch_id, if_index, ts, in_mcast, in_bcast, in_unknown) "
+                          "VALUES(?,?,?,?,?,?)", diag_rows)
+            for row in diag_rows:                 # для сравнения хватает двух-трёх последних выборок
+                c.execute("DELETE FROM port_diag WHERE switch_id=? AND if_index=? AND ts NOT IN ("
+                          "SELECT ts FROM port_diag WHERE switch_id=? AND if_index=? ORDER BY ts DESC LIMIT 3)",
+                          (row[0], row[1], row[0], row[1]))
         c.commit()
     except Exception:
         c.rollback()
@@ -734,6 +856,7 @@ def prune_events():
     cutoff = (datetime.now() - timedelta(days=EVENTS_KEEP_DAYS)).strftime(TS_FMT)
     q("DELETE FROM events WHERE ts<?", (cutoff,))
     q("DELETE FROM port_counters WHERE ts<?", ((datetime.now() - timedelta(days=2)).strftime(TS_FMT),))
+    q("DELETE FROM port_diag WHERE ts<?", ((datetime.now() - timedelta(days=2)).strftime(TS_FMT),))
     cutoff30 = (datetime.now() - timedelta(days=30)).strftime(TS_FMT)
     q("DELETE FROM port_hourly WHERE hour<?", (cutoff30,))
     q("DELETE FROM port_link_history WHERE ts<?", (cutoff30,))

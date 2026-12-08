@@ -175,6 +175,8 @@ def settings():
         set_setting("port_counters", "1" if request.form.get("port_counters") else "0")
         # v3: бот, ежедневный отчёт, зависимости, uptime
         set_setting("parent_suppress", "1" if request.form.get("parent_suppress") else "0")
+        set_setting("port_deep_diag", "1" if request.form.get("port_deep_diag") else "0")
+        set_setting("port_discard_quiet_background", "1" if request.form.get("port_discard_quiet_background") else "0")
         set_setting("tg_bot_enabled", "1" if request.form.get("tg_bot_enabled") else "0")
         set_setting("daily_report", "1" if request.form.get("daily_report") else "0")
         set_setting("uptime_track", "1" if request.form.get("uptime_track") else "0")

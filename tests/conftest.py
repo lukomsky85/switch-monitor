@@ -20,6 +20,13 @@ from switch_monitor.routes import main as main_routes  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
+def no_real_snmp_for_port_diagnosis(monkeypatch):
+    """Точечный опрос проблемных портов не должен ходить в сеть из тестов; нужные тесты подставляют свои данные."""
+    from switch_monitor import monitoring
+    monkeypatch.setattr(monitoring, "fetch_port_diag", lambda sw, ports, **kwargs: {})
+
+
+@pytest.fixture(autouse=True)
 def isolated_db(tmp_path, monkeypatch):
     """Каждый тест получает новую БД и не трогает monitor.db разработчика."""
     path = tmp_path / "monitor-test.db"

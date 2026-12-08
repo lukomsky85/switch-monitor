@@ -60,6 +60,14 @@ OID_IFOUTDISC = "1.3.6.1.2.1.2.2.1.19"    # ifOutDiscards
 OID_IFSPEED = "1.3.6.1.2.1.2.2.1.5"       # ifSpeed (bps)
 
 
+# Дополнительные счётчики: читаются точечно, только для портов с проблемой (диагностика причины).
+OID_IFINUNKNOWN = "1.3.6.1.2.1.2.2.1.15"      # ifInUnknownProtos
+OID_IFINMCAST = "1.3.6.1.2.1.31.1.1.1.2"      # ifInMulticastPkts
+OID_IFINBCAST = "1.3.6.1.2.1.31.1.1.1.3"      # ifInBroadcastPkts
+OID_IFHCINMCAST = "1.3.6.1.2.1.31.1.1.1.8"    # ifHCInMulticastPkts
+OID_IFHCINBCAST = "1.3.6.1.2.1.31.1.1.1.9"    # ifHCInBroadcastPkts
+
+
 OID_IFHCINOCT = "1.3.6.1.2.1.31.1.1.1.6"
 
 
