@@ -6,6 +6,7 @@ import pytest
 from switch_monitor import monitoring
 from switch_monitor.db import q, set_setting
 from switch_monitor.monitoring import _diag_delta, fetch_port_diag as real_fetch_port_diag
+from switch_monitor.network import switch_title
 from switch_monitor.port_diagnosis import (build_alert, classify_discards, classify_errors, discard_pct,
                                            is_background, steadiness)
 from switch_monitor.snmp import SnmpError
@@ -50,6 +51,11 @@ def test_background_discards_from_the_real_alert_are_not_called_congestion():
     (dict(d_in_disc=0, d_out_disc=400, out_load=5), "egress_microburst"),
     (dict(d_in_disc=0, d_out_disc=400, out_load=None), "egress_unknown"),
     (dict(d_in_disc=0, d_out_disc=400, out_load=5, speed=100_000_000), "egress_slow_link"),
+    (dict(dt=55, d_in_disc=16, d_in_packets=6_138, in_load=0.0), "background"),         # реальная тревога: 0,3 кадра/с, 0,26% на пустом порту
+    (dict(dt=55, d_in_disc=16, d_in_packets=6_138, in_load=0.0, recurrence=4), "background_recurring"),
+    (dict(dt=55, d_in_disc=55, d_in_packets=20_000, in_load=0.0), "ingress_filtering"),     # ровно 1 кадр/с и 0,27% — уже не «почти пустой» порт
+    (dict(dt=55, d_in_disc=55, d_in_packets=1_000_000, in_load=0.0), "background"),         # те же 1 кадр/с, но доля 0,0055%: фон по первому признаку
+    (dict(dt=55, d_in_disc=16, d_in_packets=20, in_load=0.0), "ingress_heavy"),           # 44% при крошечном трафике — не фон
     (dict(affected_ports=6), "systemic"),                                               # 6 из 24 = 25%
     (dict(affected_ports=5), "background"),                                             # меньше четверти портов
     (dict(affected_ports=3, up_ports=8), "systemic"),                                   # 3 из 8
@@ -96,8 +102,26 @@ def test_context_enriches_the_verdict():
     assert len(text) < 1800
 
 
-def test_recurring_background_is_promoted_to_warning():
-    assert classify_discards(ctx(recurrence=3))["code"] == "ingress_filtering"
+def test_recurring_background_stays_informational_and_points_to_a_source():
+    verdict = classify_discards(ctx(recurrence=3))
+    assert verdict["code"] == "background_recurring" and verdict["severity"] == "info"
+    assert "один и тот же источник" in verdict["checks"][0] and "Не уведомлять" in verdict["checks"][2]
+    assert classify_discards(ctx(recurrence=2))["code"] == "background"      # порог повторяемости — три эпизода
+
+
+def test_idle_port_alert_from_the_field_reads_sensibly():
+    c = ctx(dt=55, d_in_disc=16, d_in_packets=6_138, in_load=0.0, out_load=0.0, recurrence=4)
+    text = build_alert("discards", "port4", 4, switch_title("192.168.10.38", "192.168.10.38"), c, 2)
+    assert text.startswith("ℹ️ Коммутатор отбрасывает входящие кадры на порту port4 (#4) свича 192.168.10.38: +16 за 55 с")
+    assert "(192.168.10.38)" not in text and "загрузка входа менее 1%" in text
+    assert "регулярные фоновые отбрасывания" in text and "фильтрация входящих кадров: VLAN" not in text
+
+
+def test_switch_title_does_not_repeat_an_address_used_as_name():
+    assert switch_title("192.168.10.38", "192.168.10.38") == "192.168.10.38"
+    assert switch_title("SW-A", "192.168.10.38") == "SW-A (192.168.10.38)"
+    assert switch_title("sw.example", "SW.EXAMPLE") == "SW.EXAMPLE"
+    assert switch_title("", "10.0.0.1") == "10.0.0.1"
 
 
 # ---- чистая логика: ошибки -----------------------------------------------------------------------------------
@@ -135,6 +159,12 @@ def test_is_background_boundaries():
     assert not is_background(ctx(d_in_err=1))
     assert not is_background(ctx(in_load=20.0))
     assert not is_background(ctx(d_in_disc=300, d_in_packets=10_000_000))   # >= 5 кадров/с
+    idle = dict(dt=55, d_in_disc=16, d_in_packets=6_138, in_load=0.0)
+    assert is_background(ctx(**idle))                                        # реже 1 кадра/с, 0,26% < 1%
+    assert not is_background(ctx(**dict(idle, d_in_disc=55, d_in_packets=20_000)))      # ровно 1 кадр/с и 0,27%: оба признака не выполнены
+    assert is_background(ctx(**dict(idle, d_in_disc=55, d_in_packets=1_000_000)))       # 1 кадр/с, но доля 0,0055%: первый признак
+    assert is_background(ctx(**dict(idle, d_in_packets=1_000_000)))          # 0,0016% и 0,3 кадра/с
+    assert not is_background(ctx(**dict(idle, d_in_packets=1_500)))          # 1,05% — уже не шум даже на пустом порту
     assert discard_pct(0, 100) is None and discard_pct(10, None) is None
 
 
@@ -364,3 +394,40 @@ def test_settings_form_saves_the_two_new_options(client, auth_headers):
     assert q("SELECT value FROM settings WHERE key='port_discard_quiet_background'", one=True)["value"] == "1"
     client.post("/settings", headers=auth_headers, data={})
     assert q("SELECT value FROM settings WHERE key='port_deep_diag'", one=True)["value"] == "0"
+
+
+def idle_noise_timeline(port=4):
+    """Реальный случай: почти пустой порт, +16 discards за 55 с (0,3 кадра/с, 0,26%), два проблемных цикла."""
+    def cycle(k):
+        return {port: counter(in_oct=k * 600_000, in_disc=k * 16, in_packets=k * 6_138, descr=f"port{port}")}
+    return [("2026-01-01 10:00:00", {port: counter(descr=f"port{port}")}),
+            ("2026-01-01 10:00:55", cycle(1)), ("2026-01-01 10:01:50", cycle(2))]
+
+
+def test_idle_port_noise_is_informational_and_address_is_not_repeated(switch_factory, monkeypatch):
+    settings()
+    sw = switch_factory(name="192.168.10.38", ip="192.168.10.38")
+    (alert,) = play(sw, monkeypatch, idle_noise_timeline())
+    assert alert.startswith("ℹ️ Коммутатор отбрасывает входящие кадры на порту port4 (#4) свича 192.168.10.38: +16 за 55 с")
+    assert "(192.168.10.38)" not in alert and "in 0,26%" in alert
+    assert "фоновые отбрасывания" in alert and "фильтрация входящих кадров: VLAN" not in alert
+
+
+def test_idle_port_noise_is_silenced_by_the_background_option(switch_factory, monkeypatch):
+    settings(port_discard_quiet_background="1")
+    sw = switch_factory(name="192.168.10.38", ip="192.168.10.38")
+    assert play(sw, monkeypatch, idle_noise_timeline()) == []
+    assert q("SELECT COUNT(*) n FROM port_incidents", one=True)["n"] == 0
+
+
+def test_repeated_idle_noise_points_to_a_permanent_source(switch_factory, monkeypatch):
+    settings()
+    sw = switch_factory()
+    recent = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for _ in range(4):
+        q("INSERT INTO port_incidents(switch_id, switch_name, switch_ip, if_index, port_descr, kind, status, "
+          "opened_at, updated_at, last_seen) VALUES(?,?,?,?,?,?,?,?,?,?)",
+          (sw["id"], "n", "ip", 4, "port4", "port_discards", "resolved", recent, recent, recent))
+    (alert,) = play(sw, monkeypatch, idle_noise_timeline())
+    assert alert.startswith("ℹ️") and "повторяется: уже 4 эпизода за 7 дней" in alert
+    assert "регулярные фоновые отбрасывания" in alert and "один и тот же источник" in alert

@@ -26,6 +26,7 @@ from statistics import median
 BACKGROUND_PCT = 0.05     # доля отброшенных среди входящих, ниже которой потери считаем фоновыми, %
 BACKGROUND_FPS = 5.0      # …и частота потерь, кадров/с
 BACKGROUND_LOAD = 20.0    # …и загрузка порта, %
+QUIET_FPS = 1.0           # почти пустой порт: при потерях реже 1 кадра/с процент шумит (16 из 6000 — это 0,26%), судит частота
 LOW_LOAD = 25.0           # ниже — порт заведомо не перегружен
 HIGH_LOAD = 70.0          # выше — перегрузка вполне объясняет потери
 HEAVY_PCT = 1.0           # доля потерь, при которой «фон» уже исключён, %
@@ -71,19 +72,29 @@ def steadiness(rates):
 
 
 def is_background(c):
-    """Только входящие потери на минимальном уровне при низкой загрузке и без ошибок — шум, а не авария."""
+    """Только входящие потери на ничтожном уровне при низкой загрузке и без ошибок — шум, а не авария.
+
+    Два признака шума: (1) доля меньше 0,05% и меньше 5 кадров/с; (2) реже 1 кадра/с при доле до 1%: на почти
+    пустом порту несколько кадров дают «большой» процент, и по нему судить нельзя."""
     if c.get("d_in_err") or c.get("d_out_err") or c.get("d_out_disc"):
         return False
     in_d = c.get("d_in_disc") or 0
     if in_d <= 0:
         return False
     pct = discard_pct(in_d, c.get("d_in_packets"))
-    if pct is None or pct >= BACKGROUND_PCT:
-        return False
-    if in_d / max(c.get("dt") or 1, 1) >= BACKGROUND_FPS:
+    if pct is None:
         return False
     load = c.get("in_load")
-    return load is None or load < BACKGROUND_LOAD
+    if load is not None and load >= BACKGROUND_LOAD:
+        return False
+    fps = in_d / max(c.get("dt") or 1, 1)
+    if pct < BACKGROUND_PCT and fps < BACKGROUND_FPS:
+        return True
+    return fps < QUIET_FPS and pct < HEAVY_PCT
+
+
+def _load_text(load):
+    return "менее 1%" if load < 1 else f"{num(load, 0)}%"
 
 
 def _speed_degraded(c):
@@ -121,7 +132,7 @@ def classify_discards(c):
     evidence, excluded = [], []
 
     if load is not None:
-        evidence.append(f"загрузка {side} {num(load, 0)}%")
+        evidence.append(f"загрузка {side} {_load_text(load)}")
     only = "только входящие" if incoming and not out_d else "только исходящие" if not incoming and not in_d else None
     if only:
         evidence.append(f"потери {only}")
@@ -234,7 +245,19 @@ def classify_discards(c):
                   "ACL, port-security, 802.1X и MAC-фильтры"]
         return _verdict("ingress_heavy", "warning", title, "средняя" if load is not None else "низкая",
                         evidence, checks, excluded=["перегрузку"] if load is not None else [])
-    if is_background(c) and (c.get("recurrence") or 0) < 3:
+    if is_background(c):
+        excluded = (["перегрузку"] if load is not None else []) + ["физические ошибки"] + \
+                   (["broadcast-шторм"] if share is not None and share < 10 else [])
+        if (c.get("recurrence") or 0) >= 3:
+            return _verdict(
+                "background_recurring", "info",
+                "регулярные фоновые отбрасывания входящих кадров: эпизоды повторяются, но объём ничтожен",
+                "средняя", evidence,
+                ["Скорее всего один и тот же источник: устройство с tagged-кадрами или служебным трафиком "
+                 "(VLAN-драйвер, виртуальная машина, IP-телефон, BPDU)",
+                 "Найти его: сопоставьте время эпизодов с работой устройства за портом или отключите его на время",
+                 "Мешают уведомления: включите «Не уведомлять о фоновых discards» в настройках"],
+                excluded=excluded)
         return _verdict(
             "background", "info",
             "фоновые отбрасывания входящих кадров (VLAN, STP и служебные кадры): скорее всего безвредно",
@@ -242,8 +265,7 @@ def classify_discards(c):
             ["Если уровень не растёт, можно ничего не делать",
              "Хотите меньше таких сообщений: включите «Не уведомлять о фоновых discards» в настройках",
              link or "Если растёт, проверьте VLAN на порту: нет ли tagged-кадров чужой VLAN"],
-            excluded=(["перегрузку"] if load is not None else []) + ["физические ошибки"] +
-                     (["broadcast-шторм"] if share is not None and share < 10 else []))
+            excluded=excluded)
     checks = [link or "VLAN: нет ли на порту tagged-кадров VLAN, которой нет в allowed list/PVID "
                       "(для access-порта клиент не должен слать теги)",
               "STP и BPDU guard: порт в blocking, чужой свич или петля рядом",

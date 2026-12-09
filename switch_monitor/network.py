@@ -45,11 +45,17 @@ def _client_label(mac):
     return " ".join(parts)
 
 
+def switch_title(name, ip):
+    """«имя (ip)»; если имя совпадает с адресом, адрес не повторяется («192.168.10.38», а не «… (192.168.10.38)»)."""
+    name, ip = str(name or "").strip(), str(ip or "").strip()
+    return ip if not name or name.lower() == ip.lower() else f"{name} ({ip})"
+
+
 def _switch_label(sid):
     r = q("SELECT name, ip FROM switches WHERE id=?", (sid,), one=True)
     if not r:
         return f"#{sid}"
-    return f"{r['name']} ({r['ip']})"
+    return switch_title(r['name'], r['ip'])
 
 
 def _port_descr(sid, ifx):
@@ -678,7 +684,7 @@ def handle_trap(data, src_ip):
             sw = q("SELECT * FROM switches WHERE ip=?", (agent,), one=True)
     if not sw:
         return   # trap от неизвестного устройства — игнорируем
-    label = f"{sw['name']} ({sw['ip']})"
+    label = switch_title(sw['name'], sw['ip'])
     kind = parsed["kind"]
     # Подавление если свич в обслуживании или родитель упал
     in_maint = is_in_maintenance(sw)

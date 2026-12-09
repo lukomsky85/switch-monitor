@@ -7,7 +7,7 @@ import time
 from .cluster import cluster_am_i_primary
 from .config import TS_FMT
 from .db import get_settings, now, q
-from .network import LOOP_QUIET, NOT_UPLINK_SQL, _client_label, _switch_label
+from .network import LOOP_QUIET, NOT_UPLINK_SQL, _client_label, _switch_label, switch_title
 from .notifications import build_proxies, notify, send_telegram
 from .oui import oui_lookup
 from .state import task_heartbeat
@@ -32,7 +32,7 @@ def tg_command_status():
     if down:
         out.append("🔴 Недоступны:")
         for r in down[:15]:
-            out.append(f"  • {r['name']} ({r['ip']})")
+            out.append(f"  • {switch_title(r['name'], r['ip'])}")
         if len(down) > 15:
             out.append(f"  …и ещё {len(down) - 15}")
     else:
@@ -48,7 +48,7 @@ def tg_command_down():
         return "✅ Сейчас все отслеживаемые свичи доступны."
     out = [f"🔴 Недоступны {len(rows)} свичей:"]
     for r in rows[:20]:
-        line = f"  • {r['name']} ({r['ip']})"
+        line = f"  • {switch_title(r['name'], r['ip'])}"
         if r["last_change"]:
             try:
                 mins = int((datetime.now() - datetime.strptime(r["last_change"], TS_FMT)).total_seconds() // 60)
@@ -202,7 +202,7 @@ def daily_report_text():
     if cur_down:
         sections.append(f"\n🔴 Сейчас недоступны ({len(cur_down)}):")
         for r in cur_down[:10]:
-            sections.append(f"  • {r['name']} ({r['ip']})")
+            sections.append(f"  • {switch_title(r['name'], r['ip'])}")
     # 3. Нестабильные порты (по событиям «порт упал»)
     port_falls = q("SELECT text FROM events WHERE ts >= ? AND text LIKE '🔌 Порт% упал%' ORDER BY id", (since,))
     if port_falls:

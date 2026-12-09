@@ -17,7 +17,7 @@ from .cluster import cluster_am_i_primary
 from .config import CLUSTER_ENABLED, DB_MAINTENANCE_INTERVAL, DB_PATH, EVENTS_KEEP_DAYS, FLAP_N, HIST_KEEP_DAYS, IS_WIN, MAX_WATCH_PORTS, MONITOR_STALE_AFTER, TS_FMT
 from .db import get_settings, now, q
 from .incidents import sync_port_incident
-from .network import _fmt_ticks, _is_ubnt_device, _parse_ubnt_model, _port_descr, last_clients_text, manual_uplinks, read_ubnt_wireless
+from .network import _fmt_ticks, _is_ubnt_device, _parse_ubnt_model, _port_descr, last_clients_text, manual_uplinks, read_ubnt_wireless, switch_title
 from .port_diagnosis import build_alert, is_background, steadiness
 from .notifications import emit, flush_outbox, flush_pending, notify
 from .snmp import OID_ALIAS, OID_IFDESCR, OID_IFHCINOCT, OID_IFHCOUTOCT, OID_IFHIGHSPEED, OID_IFINDISC, OID_IFINERR, OID_IFINNUCAST, OID_IFINOCT, OID_IFINUCAST, OID_IFINBCAST, OID_IFINMCAST, OID_IFHCINBCAST, OID_IFHCINMCAST, OID_IFINUNKNOWN, OID_IFOUTDISC, OID_IFOUTERR, OID_IFOUTNUCAST, OID_IFOUTOCT, OID_IFOUTUCAST, OID_IFSPEED, OID_IFSTATUS, OID_SYSNAME, OID_UPTIME, SnmpError, UBNT_OID_SYSDESCR, snmp_request_for, traffic_rates
@@ -136,7 +136,7 @@ def check_snmp(sw):
 
 
 def apply_snmp_extra(sw, extra, threshold):
-    label = f"{sw['name']} ({sw['ip']})"
+    label = switch_title(sw['name'], sw['ip'])
     ts = now()
     if extra.get("name"):
         q("UPDATE switches SET name=? WHERE id=? AND name=ip", (extra["name"], sw["id"]))
@@ -203,7 +203,7 @@ def apply_ubnt_extra(sw, ubnt, threshold):
     - Noise floor > -85 dBm → «Высокий уровень шума»
     Троттлинг: не чаще раза в 30 минут на каждый радиомодуль."""
     sid = sw["id"]
-    label = f"{sw['name']} ({sw['ip']})"
+    label = switch_title(sw['name'], sw['ip'])
     # Сохраняем stats в БД
     try:
         q("UPDATE switches SET ubnt_state=? WHERE id=?", (json.dumps(ubnt), sid))
@@ -407,7 +407,7 @@ def apply_port_counters(sw, counters, threshold):
     speed_alert_pct = max(50, min(99, int(s.get("port_speed_alert", "90") or 90)))
     quiet_background = s.get("port_discard_quiet_background") == "1"
     deep_enabled = s.get("port_deep_diag", "1") == "1"
-    label = f"{sw['name']} ({sw['ip']})"
+    label = switch_title(sw['name'], sw['ip'])
     ts = now()
     sid = sw["id"]
     last = {}
@@ -670,7 +670,7 @@ def recent_downs(label, hours=1):
 
 def apply_result(sw, ok, threshold, err="", snmp_failed=False, pend=None, latency_ms=0):
     ts = now()
-    label = f"{sw['name']} ({sw['ip']})"
+    label = switch_title(sw['name'], sw['ip'])
     sid = sw["id"]
     # Зависимости и обслуживание: пишем в uptime_log всегда, но тревоги можем подавить
     in_maint = is_in_maintenance(sw)
@@ -1057,7 +1057,7 @@ def switch_list():
                 maint_active = datetime.strptime(maint_until, TS_FMT) > n
             except (ValueError, TypeError):
                 maint_active = False
-        label = f"{r['name']} ({r['ip']})"
+        label = switch_title(r['name'], r['ip'])
         currently_down = r["status"] == "down" and bool(r["enabled"])
         had_down_24h = currently_down or label in down_24h_at
         last_down = down_24h_at.get(label) or (r["last_change"] if currently_down else None)
